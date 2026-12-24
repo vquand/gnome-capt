@@ -1,0 +1,7 @@
+{
+  "uuid": "gnome-capt@vquand",
+  "name": "gnome-capt",
+  "description": "Replaces GNOME's screenshot tool with gnome-capt: Print key, quick settings button, recording controls and notifications.",
+  "shell-version": ["51"],
+  "url": "https://github.com/vquand/gnome-capt"
+}

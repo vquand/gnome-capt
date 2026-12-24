@@ -1,0 +1,57 @@
+# gnome-capt
+Screen capturing, annotation, recording, compatible with Wayland
+
+Start "Screen Capture" from the app grid. An optional GNOME Shell extension makes it replace GNOME's own tool.
+Written in Rust with GPUI.
+
+- **Screenshot** a screen (any monitor), a window or an area. Drag any edge or corner to resize the area. *Capture* saves it, *Capture and annotate* opens the editor, Ctrl+C copies it.
+- **Annotate**: arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse, text (font, size, color), numbered steps, pixelate, crop.
+- **Record** the screen with no sound, system sound, or the sound of one app. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.
+- **Fast encoding**: mp4 and mkv use the NVIDIA encoder when there is one with memory to spare, otherwise the CPU. webm always uses the CPU.
+- **Record sound only**, from the system or one app.
+- **Settings** (sliders button, or right-click the app icon): folder and format for images, video and audio.
+- **Move the panel** with the arrows button: eight places, remembered for next time.
+
+## Install
+
+Needs GNOME 51 on Wayland, Rust, PipeWire with `pipewire-pulse`, and GStreamer with its base, good, bad, ugly, libav and PipeWire plugins. The installer checks for `gst-launch-1.0`, `pactl`, `pw-dump` and `pw-link`.
+
+```sh
+./install.sh
+```
+
+The app works at once. Log out and in once to activate the extension, and again after each update.
+
+To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
+
+## With and without the extension
+
+| | With | Without |
+|---|---|---|
+| Open | Print key, quick settings, app grid | App grid |
+| Capture one window | Yes | No |
+| Copy with Ctrl+C | Yes | No |
+| Pointer in screenshots | Yes | No |
+| While recording | Button next to the clock. Over a full-screen app: island in a corner, outside the recorded area if there is room | Small window you can move; GNOME's orange button also stops a video |
+
+## Keys
+
+| Key | Action |
+|---|---|
+| Enter | Capture or record |
+| Ctrl+C | Copy the screenshot to the clipboard, without saving a file |
+| S / C / W | Area / this screen / window |
+| V | Switch between screenshot and recording |
+| P | Show the pointer |
+| Esc | Cancel |
+| Ctrl+Z, Ctrl+Shift+Z, Ctrl+S | Undo, redo, save (editor) |
+
+The Print key does nothing while the capture screen or the editor is open.
+
+## Development
+
+`cargo test` runs the tests. [AGENTS.md](AGENTS.md) explains how the program and the extension work together.
+
+## License
+
+MIT

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Capture
+Comment=Capture, annotate and record the screen or sound
+Exec=gnome-capt
+Icon=applets-screenshooter
+Categories=Utility;
+Keywords=screenshot;recording;capture;annotate;
+StartupNotify=false
+Actions=settings;
+
+[Desktop Action settings]
+Name=Settings
+Exec=gnome-capt settings
