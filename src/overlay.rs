@@ -461,7 +461,12 @@ impl Overlay {
                     .map_err(Into::into)
                     .and_then(|_| draw::save(&picture, &file))
                     .or_else(|error| save_instead(&picture, error))?;
-                become_command(&["annotate", &file.to_string_lossy()]);
+                let file = file.to_string_lossy();
+                if self.desktop.can_copy {
+                    become_command(&["annotate", &file]);
+                } else {
+                    become_command(&["annotate", &file, "--no-copy"]);
+                }
             }
             emit_saved(&draw::save_screenshot(&picture)?, "image");
             Ok(())

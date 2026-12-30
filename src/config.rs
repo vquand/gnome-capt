@@ -20,6 +20,9 @@ pub struct Config {
     pub audio: Output,
     /// Place of the capture panel in a 3x3 grid, row by row. The centre (4) is not used.
     pub panel: usize,
+    /// Mosaic and blur strength, remembered between sessions.
+    pub pixelate_level: f32,
+    pub blur_level: f32,
 }
 
 impl Default for Config {
@@ -34,6 +37,8 @@ impl Default for Config {
             video: output(dirs::video_dir(), "Videos", "Screencasts", "mp4"),
             audio: output(dirs::audio_dir(), "Music", "Recordings", "flac"),
             panel: 7,
+            pixelate_level: 5.,
+            blur_level: 5.,
         }
     }
 }
@@ -55,6 +60,14 @@ impl Config {
         if config.panel > 8 || config.panel == 4 {
             config.panel = default.panel;
         }
+        if !config.pixelate_level.is_finite() {
+            config.pixelate_level = default.pixelate_level;
+        }
+        if !config.blur_level.is_finite() {
+            config.blur_level = default.blur_level;
+        }
+        config.pixelate_level = config.pixelate_level.clamp(1., 10.);
+        config.blur_level = config.blur_level.clamp(1., 10.);
         for (output, formats, fallback) in [
             (&mut config.image, IMAGE_FORMATS, default.image),
             (&mut config.video, VIDEO_FORMATS, default.video),

@@ -18,12 +18,12 @@ The shell keeps the old extension code until the next login, but uses a new prog
 |---|---|
 | `src/main.rs` | Subcommands, messages to the extension, `become_command` |
 | `src/overlay.rs` | The full-screen picker over a frozen picture of the desktop |
-| `src/editor.rs` | The annotation window |
-| `src/draw.rs` | Shapes, rendering and saving. Preview and saved file share `render` |
+| `src/editor.rs` | The annotation window: tools, floating controls, selection handles, copy |
+| `src/draw.rs` | Shapes, rotation, fills, mosaic and blur, rendering and saving. Preview and saved file share `render` |
 | `src/record.rs` | Recording: Mutter ScreenCast, PipeWire, `gst-launch-1.0` |
 | `src/standalone.rs` | What the extension would do, for when it is missing |
 | `src/apps.rs` | Names and icons of apps that play sound |
-| `src/config.rs`, `src/settings.rs` | Saved settings and their window |
+| `src/config.rs`, `src/settings.rs` | Saved settings, including mosaic and blur levels, and their window |
 | `src/ui.rs` | Shared icons, buttons and window options |
 | `extension/extension.js` | Print key, frozen screen, window placement, recording controls, notifications, clipboard |
 
@@ -33,12 +33,12 @@ The shell keeps the old extension code until the next login, but uses a new prog
 - Both sides send one JSON object per line over the program's stdin and stdout. Print nothing else to stdout; use stderr for logs.
 - The extension first sends the desktop (`Desktop` in `overlay.rs`). The program sends `event` messages: `window`, `copy`, `annotating`, `recording`, `saved`, `failed`. Only `window` and `copy` get an answer.
 - End of file on stdin means: stop recording.
-- To go from picker to editor, recorder or settings, the process replaces itself (`become_command`). It keeps its pid and pipes, and the overlay is gone at once.
+- To go from picker to editor, recorder or settings, the process replaces itself (`become_command`). It keeps its pid and pipes, and the overlay is gone at once. When the extension cannot copy, the picker starts the editor with `--no-copy` so it never sends a `copy` message the extension would not answer.
 - Temporary files are in a private folder under `$XDG_RUNTIME_DIR/gnome-capt`. The extension deletes it when the process ends.
 
 ## Things to know
 
-- GPUI cannot put images on the Wayland clipboard. The extension does it.
+- GPUI cannot put images on the Wayland clipboard. The extension does it; the editor uses the same `copy` message and waits for the answer.
 - A Wayland app cannot place or raise its own windows. The extension does it.
 - Never lose a capture: on an error, save the picture or recording anyway and report the error.
 - `shortcut:` comments mark known limits and when to fix them.

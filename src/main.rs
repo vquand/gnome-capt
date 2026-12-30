@@ -65,7 +65,8 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        ["annotate", file] => editor::run(file.into()),
+        ["annotate", file, "--no-copy"] => editor::run(file.into(), false),
+        ["annotate", file] => editor::run(file.into(), has_extension()),
         ["record", job] => record::run(serde_json::from_str(job).context("bad record job")?),
         _ => bail!("usage: gnome-capt [settings | annotate FILE]\nWithout arguments it opens the capture screen."),
     }
