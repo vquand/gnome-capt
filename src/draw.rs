@@ -4,12 +4,14 @@ use crate::config::Config;
 use anyhow::{Context as _, Result};
 use image::{Rgba, RgbaImage};
 use resvg::{tiny_skia, usvg};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tool {
+    Move,
     Crop,
     Arrow,
     Line,
@@ -21,6 +23,7 @@ pub enum Tool {
     Text,
     Step,
     Pixelate,
+    Blur,
 }
 
 /// All coordinates are image pixels.
@@ -33,18 +36,141 @@ pub struct Shape {
     pub text: String,
     pub font: String,
     pub font_size: f32,
+    /// Solid inside for shapes that enclose an area.
+    pub filled: bool,
+    /// Clockwise radians around the centre of `bounds`.
+    pub rotation: f32,
+    /// Strength of pixelate or blur, from 1 to 10.
+    pub level: f32,
 }
 
 impl Shape {
+    pub fn new(tool: Tool, at: [f32; 2], color: u32, width: f32, font: String, font_size: f32) -> Self {
+        Self {
+            tool,
+            points: vec![at],
+            color,
+            width,
+            text: String::new(),
+            font,
+            font_size,
+            filled: false,
+            rotation: 0.,
+            level: 5.,
+        }
+    }
+
     /// `[x, y, width, height]` between the first and the last point.
     pub fn rect(&self) -> [f32; 4] {
         let (a, b) = (self.points[0], self.points[self.points.len() - 1]);
         [a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
     }
 
+    /// How far the visible stroke reaches outside the stored points.
+    pub fn stroke_margin(&self) -> f32 {
+        match self.tool {
+            Tool::Line | Tool::Pen | Tool::Rect | Tool::RoundRect | Tool::Ellipse => self.width / 2.,
+            Tool::Arrow => self.width * 2. + 3.,
+            Tool::Highlighter => self.width * 2.5,
+            _ => 0.,
+        }
+    }
+
+    /// The whole shape in image pixels, before rotation, including its stroke.
+    pub fn bounds(&self) -> [f32; 4] {
+        if self.tool == Tool::Text {
+            let [x, y] = self.points[0];
+            let lines = self.text.split('\n').count().max(1) as f32;
+            let width = text_width(&self.text, &self.font, self.font_size);
+            return [x, y, width, lines * self.font_size * 1.25];
+        }
+        if self.tool == Tool::Step {
+            let [x, y] = self.points[0];
+            let radius = 10. + self.width * 2.;
+            return [x - radius, y - radius, radius * 2., radius * 2.];
+        }
+        let first = self.points[0];
+        let (mut min, mut max) = (first, first);
+        for point in &self.points {
+            min[0] = min[0].min(point[0]);
+            min[1] = min[1].min(point[1]);
+            max[0] = max[0].max(point[0]);
+            max[1] = max[1].max(point[1]);
+        }
+        let margin = self.stroke_margin();
+        [
+            min[0] - margin,
+            min[1] - margin,
+            max[0] - min[0] + margin * 2.,
+            max[1] - min[1] + margin * 2.,
+        ]
+    }
+
+    pub fn center(&self) -> [f32; 2] {
+        let [x, y, w, h] = self.bounds();
+        [x + w / 2., y + h / 2.]
+    }
+
+    /// Whether `point` touches the shape, with `reach` extra image pixels around its edges.
+    pub fn hits(&self, point: [f32; 2], reach: f32) -> bool {
+        let center = self.center();
+        let local = rotate_point(point, center, -self.rotation);
+        let [x, y, w, h] = self.bounds();
+        match self.tool {
+            Tool::Move | Tool::Crop => false,
+            Tool::Rect | Tool::RoundRect | Tool::Text | Tool::Pixelate | Tool::Blur => {
+                local[0] >= x - reach
+                    && local[0] <= x + w + reach
+                    && local[1] >= y - reach
+                    && local[1] <= y + h + reach
+            }
+            Tool::Ellipse => {
+                let rx = w / 2. + reach;
+                let ry = h / 2. + reach;
+                if rx <= 0. || ry <= 0. {
+                    return false;
+                }
+                let dx = (local[0] - center[0]) / rx;
+                let dy = (local[1] - center[1]) / ry;
+                dx * dx + dy * dy <= 1.
+            }
+            Tool::Line => {
+                let a = self.points[0];
+                let b = self.points[self.points.len() - 1];
+                distance_to_segment(local, a, b) <= self.width / 2. + reach
+            }
+            Tool::Arrow => {
+                let a = self.points[0];
+                let b = self.points[self.points.len() - 1];
+                let (p1, p2, tip) = arrow_head(a, b, self.width);
+                distance_to_segment(local, a, b) <= self.width / 2. + reach
+                    || inside_triangle(local, p1, p2, tip)
+                    || [
+                        (p1, p2),
+                        (p1, tip),
+                        (p2, tip),
+                    ]
+                    .into_iter()
+                    .any(|(first, second)| distance_to_segment(local, first, second) <= reach)
+            }
+            Tool::Pen | Tool::Highlighter => {
+                let width = if self.tool == Tool::Pen { self.width } else { self.width * 5. };
+                self.points.windows(2).any(|pair| {
+                    distance_to_segment(local, pair[0], pair[1]) <= width / 2. + reach
+                })
+            }
+            Tool::Step => {
+                let pivot = self.points[0];
+                let radius = 10. + self.width * 2.;
+                (local[0] - pivot[0]).hypot(local[1] - pivot[1]) <= radius + reach
+            }
+        }
+    }
+
     /// False for an accidental click with a drag tool, and for blank text.
     pub fn is_visible(&self) -> bool {
         match self.tool {
+            Tool::Move => false,
             Tool::Text => !self.text.trim().is_empty(),
             Tool::Step => true,
             Tool::Pen | Tool::Highlighter => self.points.len() > 1,
@@ -56,27 +182,33 @@ impl Shape {
         let [x, y, w, h] = self.rect();
         let color = format!("#{:06x}", self.color);
         let width = self.width;
+        let filled = self.filled && matches!(self.tool, Tool::Rect | Tool::RoundRect | Tool::Ellipse);
+        let fill = if filled { format!("fill='{color}'") } else { "fill='none'".into() };
         let stroke = format!(
-            "fill='none' stroke='{color}' stroke-width='{width}' stroke-linejoin='round' stroke-linecap='round'"
+            "{fill} stroke='{color}' stroke-width='{width}' stroke-linejoin='round' stroke-linecap='round'"
         );
+        let rotated = self.rotation.abs() > 1e-5;
+        if rotated {
+            let [cx, cy] = self.center();
+            let _ = write!(out, "<g transform='rotate({} {cx} {cy})'>", self.rotation.to_degrees());
+        }
         let _ = match self.tool {
-            Tool::Crop | Tool::Pixelate => Ok(()),
+            Tool::Move | Tool::Crop | Tool::Pixelate | Tool::Blur => Ok(()),
             Tool::Line => {
                 let ([ax, ay], [bx, by]) = (self.points[0], self.points[self.points.len() - 1]);
                 write!(out, "<line x1='{ax}' y1='{ay}' x2='{bx}' y2='{by}' {stroke}/>")
             }
             Tool::Arrow => {
-                let ([ax, ay], [bx, by]) = (self.points[0], self.points[self.points.len() - 1]);
-                let length = (bx - ax).hypot(by - ay).max(0.1);
-                let (ux, uy) = ((bx - ax) / length, (by - ay) / length);
-                let head = (width * 4. + 6.).min(length);
-                let (cx, cy) = (bx - ux * head, by - uy * head);
-                let (px, py) = (-uy * head * 0.5, ux * head * 0.5);
+                let a = self.points[0];
+                let b = self.points[self.points.len() - 1];
+                let (p1, p2, tip) = arrow_head(a, b, width);
+                let base = [(p1[0] + p2[0]) / 2., (p1[1] + p2[1]) / 2.];
                 write!(
                     out,
-                    "<line x1='{ax}' y1='{ay}' x2='{cx}' y2='{cy}' {stroke}/>\
-                     <polygon points='{bx},{by} {},{} {},{}' fill='{color}'/>",
-                    cx + px, cy + py, cx - px, cy - py
+                    "<line x1='{}' y1='{}' x2='{}' y2='{}' {stroke}/>\
+                     <polygon points='{},{},{},{},{},{}' fill='{color}'/>",
+                    a[0], a[1], base[0], base[1],
+                    p1[0], p1[1], tip[0], tip[1], p2[0], p2[1]
                 )
             }
             Tool::Pen | Tool::Highlighter => {
@@ -119,7 +251,48 @@ impl Shape {
                 )
             }
         };
+        if rotated {
+            out.push_str("</g>");
+        }
     }
+}
+
+pub fn rotate_point(point: [f32; 2], center: [f32; 2], angle: f32) -> [f32; 2] {
+    let (sin, cos) = angle.sin_cos();
+    let x = point[0] - center[0];
+    let y = point[1] - center[1];
+    [center[0] + x * cos - y * sin, center[1] + x * sin + y * cos]
+}
+
+fn distance_to_segment(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let length = dx * dx + dy * dy;
+    if length <= f32::EPSILON {
+        return (point[0] - a[0]).hypot(point[1] - a[1]);
+    }
+    let t = (((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / length).clamp(0., 1.);
+    (point[0] - (a[0] + t * dx)).hypot(point[1] - (a[1] + t * dy))
+}
+
+/// The two base corners and the tip of an arrowhead at `b`.
+fn arrow_head(a: [f32; 2], b: [f32; 2], width: f32) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let ([ax, ay], [bx, by]) = (a, b);
+    let length = (bx - ax).hypot(by - ay).max(0.1);
+    let (ux, uy) = ((bx - ax) / length, (by - ay) / length);
+    let head = (width * 4. + 6.).min(length);
+    let (cx, cy) = (bx - ux * head, by - uy * head);
+    let (px, py) = (-uy * head * 0.5, ux * head * 0.5);
+    ([cx + px, cy + py], [cx - px, cy - py], b)
+}
+
+fn inside_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let cross = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let (d1, d2, d3) = (cross(a, b, point), cross(b, c, point), cross(c, a, point));
+    let negative = d1 < 0. || d2 < 0. || d3 < 0.;
+    let positive = d1 > 0. || d2 > 0. || d3 > 0.;
+    !(negative && positive)
 }
 
 fn luminance(color: u32) -> f32 {
@@ -138,6 +311,41 @@ fn escape(text: &str) -> String {
             _ => c.to_string(),
         })
         .collect()
+}
+
+/// Width of the widest line, in image pixels, measured with the same fonts as `render`.
+fn text_width(text: &str, font: &str, font_size: f32) -> f32 {
+    static WIDTHS: OnceLock<Mutex<HashMap<(String, String, u32), f32>>> = OnceLock::new();
+    let key = (text.to_string(), font.to_string(), font_size.to_bits());
+    let cache = WIDTHS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(width) = cache.lock().ok().and_then(|cache| cache.get(&key).copied()) {
+        return width;
+    }
+    let mut body = String::new();
+    for line in text.split('\n') {
+        let _ = write!(
+            body,
+            "<text x='0' y='0' font-family='\"{}\"' font-size='{font_size}' xml:space='preserve'>{}</text>",
+            escape(font),
+            escape(line)
+        );
+    }
+    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>{body}</svg>");
+    let measured = usvg::Tree::from_str(&svg, &usvg::Options { fontdb: fonts(), ..Default::default() })
+        .ok()
+        .map(|tree| {
+            let bounds = tree.root().abs_bounding_box();
+            bounds.right() - bounds.left()
+        })
+        .filter(|width| *width > 0.);
+    let width = measured.unwrap_or_else(|| {
+        let chars = text.split('\n').map(|line| line.chars().count()).max().unwrap_or(0).max(1);
+        chars as f32 * font_size * 0.6
+    });
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, width);
+    }
+    width
 }
 
 fn fonts() -> Arc<usvg::fontdb::Database> {
@@ -165,8 +373,8 @@ pub fn render(base: &RgbaImage, shapes: &[Shape], scale: f32) -> Result<tiny_ski
         .context("image is too large")?;
     let transform = tiny_skia::Transform::from_scale(scale, scale);
 
-    for shape in shapes.iter().filter(|shape| shape.tool == Tool::Pixelate) {
-        pixelate(base, shape.rect(), &mut canvas, transform);
+    for shape in shapes.iter().filter(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur)) {
+        apply_effect(base, shape, &mut canvas, transform);
     }
 
     let mut svg = format!(
@@ -185,32 +393,118 @@ pub fn render(base: &RgbaImage, shapes: &[Shape], scale: f32) -> Result<tiny_ski
     Ok(canvas)
 }
 
-/// Cover `rect` with opaque blocks, each the average of the pixels under it.
-fn pixelate(base: &RgbaImage, rect: [f32; 4], canvas: &mut tiny_skia::Pixmap, transform: tiny_skia::Transform) {
-    let clamp = |v: f32, max: u32| v.clamp(0., max as f32) as u32;
-    let (left, top) = (clamp(rect[0], base.width()), clamp(rect[1], base.height()));
-    let right = clamp((rect[0] + rect[2]).ceil(), base.width());
-    let bottom = clamp((rect[1] + rect[3]).ceil(), base.height());
-    // Small blocks leave text readable.
-    let block = ((right - left).min(bottom - top) / 6).clamp(14, 48);
-    for y in (top..bottom).step_by(block as usize) {
-        for x in (left..right).step_by(block as usize) {
-            let (w, h) = (block.min(right - x), block.min(bottom - y));
-            let mut sum = [0u32; 3];
-            for py in y..y + h {
-                for px in x..x + w {
+/// Cover the shape with opaque blocks, or blur what is under it.
+fn apply_effect(base: &RgbaImage, shape: &Shape, canvas: &mut tiny_skia::Pixmap, transform: tiny_skia::Transform) {
+    let [x, y, w, h] = shape.rect();
+    if w <= 0. || h <= 0. {
+        return;
+    }
+    let center = [x + w / 2., y + h / 2.];
+    let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+        .map(|point| rotate_point(point, center, shape.rotation));
+    let min_x = corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min).floor().max(0.);
+    let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min).floor().max(0.);
+    let max_x = corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max).ceil().min(base.width() as f32);
+    let max_y = corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max).ceil().min(base.height() as f32);
+    if max_x <= min_x || max_y <= min_y {
+        return;
+    }
+    let (left, top, right, bottom) = (min_x as u32, min_y as u32, max_x as u32, max_y as u32);
+    let (width, height) = (right - left, bottom - top);
+    let Some(mut layer) = tiny_skia::Pixmap::new(width, height) else {
+        return;
+    };
+    let data = layer.data_mut();
+    let (sin, cos) = (-shape.rotation).sin_cos();
+    let inside = |px: u32, py: u32| -> Option<[f32; 2]> {
+        let dx = px as f32 + 0.5 - center[0];
+        let dy = py as f32 + 0.5 - center[1];
+        let lx = center[0] + dx * cos - dy * sin;
+        let ly = center[1] + dx * sin + dy * cos;
+        (lx >= x && lx < x + w && ly >= y && ly < y + h).then_some([lx, ly])
+    };
+    match shape.tool {
+        Tool::Pixelate => {
+            let level = shape.level.clamp(1., 10.);
+            let cell = (w.min(h) / 6.).clamp(8., 48.);
+            let block = (cell * level / 5.).clamp(2., 160.);
+            let cols = ((w / block).ceil() as usize).max(1);
+            let rows = ((h / block).ceil() as usize).max(1);
+            let mut sums = vec![[0u32; 4]; cols * rows];
+            let mut cells = vec![-1i32; (width * height) as usize];
+            for py in top..bottom {
+                for px in left..right {
+                    let Some([lx, ly]) = inside(px, py) else { continue };
+                    let col = (((lx - x) / block).floor() as usize).min(cols - 1);
+                    let row = (((ly - y) / block).floor() as usize).min(rows - 1);
+                    let cell = row * cols + col;
+                    cells[((py - top) * width + px - left) as usize] = cell as i32;
                     let pixel = base.get_pixel(px, py);
-                    (0..3).for_each(|i| sum[i] += pixel[i] as u32);
+                    for channel in 0..3 {
+                        sums[cell][channel] += pixel[channel] as u32;
+                    }
+                    sums[cell][3] += 1;
                 }
             }
-            let [r, g, b] = sum.map(|s| (s / (w * h)) as u8);
-            let mut paint = tiny_skia::Paint { anti_alias: false, ..Default::default() };
-            paint.set_color_rgba8(r, g, b, 255);
-            if let Some(rect) = tiny_skia::Rect::from_xywh(x as f32, y as f32, w as f32, h as f32) {
-                canvas.fill_rect(rect, &paint, transform, None);
+            for py in top..bottom {
+                for px in left..right {
+                    let cell = cells[((py - top) * width + px - left) as usize];
+                    if cell < 0 {
+                        continue;
+                    }
+                    let sum = sums[cell as usize];
+                    if sum[3] == 0 {
+                        continue;
+                    }
+                    let color = [
+                        (sum[0] / sum[3]) as u8,
+                        (sum[1] / sum[3]) as u8,
+                        (sum[2] / sum[3]) as u8,
+                        255,
+                    ];
+                    let i = (((py - top) * width + px - left) * 4) as usize;
+                    data[i..i + 4].copy_from_slice(&color);
+                }
             }
         }
+        Tool::Blur => {
+            let sigma = (shape.level.clamp(1., 10.) * 1.2).max(0.5);
+            let pad = (sigma * 3.).ceil() as u32;
+            let crop_left = left.saturating_sub(pad);
+            let crop_top = top.saturating_sub(pad);
+            let crop_right = (right + pad).min(base.width());
+            let crop_bottom = (bottom + pad).min(base.height());
+            let crop = image::imageops::crop_imm(
+                base,
+                crop_left,
+                crop_top,
+                crop_right - crop_left,
+                crop_bottom - crop_top,
+            )
+            .to_image();
+            let blurred = image::imageops::fast_blur(&crop, sigma);
+            for py in top..bottom {
+                for px in left..right {
+                    if inside(px, py).is_none() {
+                        continue;
+                    }
+                    let pixel = blurred.get_pixel(px - crop_left, py - crop_top);
+                    let color = [pixel[0], pixel[1], pixel[2], 255];
+                    let i = (((py - top) * width + px - left) * 4) as usize;
+                    data[i..i + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        _ => return,
     }
+    canvas.draw_pixmap(
+        left as i32,
+        top as i32,
+        layer.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        transform,
+        None,
+    );
 }
 
 /// The final image: base, annotations, then crop.
@@ -293,6 +587,9 @@ mod tests {
             text: "a<b & 'c'".into(),
             font: "it's".into(),
             font_size: 30.,
+            filled: false,
+            rotation: 0.,
+            level: 5.,
         }
     }
 
@@ -319,6 +616,52 @@ mod tests {
     }
 
     #[test]
+    fn solid_shapes_fill_their_inside() {
+        let base = RgbaImage::from_pixel(100, 100, Rgba([255; 4]));
+        for tool in [Tool::Rect, Tool::RoundRect, Tool::Ellipse] {
+            let mut outlined = shape(tool, &[[20., 20.], [80., 80.]]);
+            let result = flatten(&base, &[outlined.clone()], None).unwrap();
+            assert_eq!(result.get_pixel(50, 50), &Rgba([255; 4]), "{tool:?} was filled");
+            outlined.filled = true;
+            let result = flatten(&base, &[outlined], None).unwrap();
+            assert_eq!(result.get_pixel(50, 50), &Rgba([0xff, 0, 0, 255]), "{tool:?} was not filled");
+        }
+    }
+
+    #[test]
+    fn blur_and_levels_change_the_effect() {
+        let edge = RgbaImage::from_fn(100, 100, |x, _| {
+            if x < 50 { Rgba([0, 0, 0, 255]) } else { Rgba([255, 255, 255, 255]) }
+        });
+        let mut blur = shape(Tool::Blur, &[[20., 20.], [80., 80.]]);
+        let result = flatten(&edge, &[blur.clone()], None).unwrap();
+        assert_ne!(result.get_pixel(48, 40), edge.get_pixel(48, 40));
+        assert_eq!(result.get_pixel(5, 5), edge.get_pixel(5, 5));
+        assert_eq!(result.get_pixel(90, 90), edge.get_pixel(90, 90));
+        blur.level = 10.;
+        let more = flatten(&edge, &[blur], None).unwrap();
+        assert_ne!(result.get_pixel(48, 40), more.get_pixel(48, 40));
+        let gradient = RgbaImage::from_fn(100, 100, |x, _| Rgba([(x * 2) as u8, 0, 0, 255]));
+        let mut mosaic = shape(Tool::Pixelate, &[[20., 20.], [80., 80.]]);
+        let fine = flatten(&gradient, &[mosaic.clone()], None).unwrap();
+        mosaic.level = 10.;
+        let coarse = flatten(&gradient, &[mosaic], None).unwrap();
+        assert_ne!(fine.get_pixel(40, 40), coarse.get_pixel(40, 40));
+    }
+
+    #[test]
+    fn rotated_shapes_stay_near_their_centre() {
+        let base = RgbaImage::from_pixel(200, 200, Rgba([255; 4]));
+        let mut rect = shape(Tool::Rect, &[[80., 90.], [120., 110.]]);
+        rect.rotation = std::f32::consts::FRAC_PI_2;
+        let result = flatten(&base, &[rect], None).unwrap();
+        assert_ne!(result.get_pixel(110, 100), base.get_pixel(110, 100));
+        assert_ne!(result.get_pixel(90, 100), base.get_pixel(90, 100));
+        assert_eq!(result.get_pixel(100, 100), base.get_pixel(100, 100));
+        assert_eq!(result.get_pixel(80, 70), base.get_pixel(80, 70));
+    }
+
+    #[test]
     fn a_full_disk_is_an_error() {
         let dir = std::env::temp_dir().join(format!("gnome-capt-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -331,6 +674,27 @@ mod tests {
             assert!(save(&RgbaImage::new(20, 20), &path).is_err(), "{format}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_width_follows_the_glyphs() {
+        let mut wide = shape(Tool::Text, &[[10., 10.]]);
+        wide.text = "WWWW".into();
+        let mut narrow = shape(Tool::Text, &[[10., 10.]]);
+        narrow.text = "iiii".into();
+        assert!(wide.bounds()[2] > narrow.bounds()[2] * 1.5);
+    }
+
+    #[test]
+    fn thick_strokes_and_arrowheads_are_clickable() {
+        let mut outline = shape(Tool::Rect, &[[40., 40.], [100., 100.]]);
+        outline.width = 20.;
+        assert!(outline.hits([32., 70.], 0.));
+        let arrow = shape(Tool::Arrow, &[[20., 100.], [180., 100.]]);
+        assert!(arrow.hits([162., 106.], 0.));
+        let base = RgbaImage::from_pixel(220, 200, Rgba([255; 4]));
+        let drawn = flatten(&base, &[arrow], None).unwrap();
+        assert_eq!(drawn.get_pixel(162, 106), &Rgba([0xff, 0, 0, 255]));
     }
 
     #[test]

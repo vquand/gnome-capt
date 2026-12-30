@@ -5,7 +5,7 @@ Start "Screen Capture" from the app grid. An optional GNOME Shell extension make
 Written in Rust with GPUI.
 
 - **Screenshot** a screen (any monitor), a window or an area. Drag any edge or corner to resize the area. *Capture* saves it, *Capture and annotate* opens the editor, Ctrl+C copies it.
-- **Annotate**: arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse, text (font, size, color), numbered steps, pixelate, crop.
+- **Annotate**: hand tool to select, move, resize and rotate items and edit text; arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse (outline or filled), text (font, size, color), numbered steps, mosaic, blur, crop. Controls float over the bottom of the picture and show only what fits the chosen tool or selected item. Blur and mosaic strength is remembered.
 - **Record** the screen with no sound, system sound, or the sound of one app. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.
 - **Fast encoding**: mp4 and mkv use the NVIDIA encoder when there is one with memory to spare, otherwise the CPU. webm always uses the CPU.
 - **Record sound only**, from the system or one app.
@@ -39,12 +39,13 @@ To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
 | Key | Action |
 |---|---|
 | Enter | Capture or record |
-| Ctrl+C | Copy the screenshot to the clipboard, without saving a file |
+| Ctrl+C | Copy the screenshot to the clipboard, without saving a file (also in the editor, which then closes) |
 | S / C / W | Area / this screen / window |
 | V | Switch between screenshot and recording |
 | P | Show the pointer |
 | Esc | Cancel |
 | Ctrl+Z, Ctrl+Shift+Z, Ctrl+S | Undo, redo, save (editor) |
+| Enter, Esc | Edit selected text, finish text or deselect (editor, hand tool) |
 
 The Print key does nothing while the capture screen or the editor is open.
 

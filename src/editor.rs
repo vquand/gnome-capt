@@ -1,5 +1,6 @@
 //! The annotation window.
 
+use crate::config::Config;
 use crate::draw::{self, Shape, Tool};
 use crate::ui::*;
 use crate::{emit, emit_failed, emit_saved, has_extension};
@@ -14,7 +15,8 @@ use std::sync::Arc;
 /// Inside the runtime folder. The extension uses the same name.
 pub const TEMP_FOLDER: &str = "gnome-capt";
 
-const TOOLS: [(Tool, &str, &str); 11] = [
+const TOOLS: [(Tool, &str, &str); 13] = [
+    (Tool::Move, "hand", "Move and select"),
     (Tool::Arrow, "arrow", "Arrow"),
     (Tool::Line, "line", "Line"),
     (Tool::Pen, "pen", "Pen"),
@@ -24,16 +26,94 @@ const TOOLS: [(Tool, &str, &str); 11] = [
     (Tool::Ellipse, "ellipse", "Ellipse"),
     (Tool::Text, "text", "Text"),
     (Tool::Step, "step", "Numbered step"),
-    (Tool::Pixelate, "pixelate", "Pixelate"),
+    (Tool::Pixelate, "pixelate", "Mosaic"),
+    (Tool::Blur, "blur", "Blur"),
     (Tool::Crop, "crop", "Crop"),
 ];
 const COLORS: [u32; 8] =
     [0xe01b24, 0xff7800, 0xf6d32d, 0x33d17a, 0x3584e4, 0x9141ac, 0x000000, 0xffffff];
+/// Distance of the rotation handle above the top edge, in screen pixels.
+/// Small enough to stay inside the padding around the image, so it is always reachable.
+const ROTATE_DISTANCE: f32 = 14.;
+/// Smallest size a resize drag leaves.
+const MIN_SIZE: f32 = 1.;
 
 #[derive(Clone, Default)]
 struct Drawing {
     shapes: Vec<Shape>,
     crop: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Anchor {
+    NW, N, NE, E, SE, S, SW, W,
+}
+
+impl Anchor {
+    const ALL: [Anchor; 8] = [
+        Anchor::NW, Anchor::N, Anchor::NE, Anchor::E,
+        Anchor::SE, Anchor::S, Anchor::SW, Anchor::W,
+    ];
+
+    fn affects_x(self) -> bool {
+        matches!(self, Anchor::NW | Anchor::NE | Anchor::E | Anchor::SE | Anchor::SW | Anchor::W)
+    }
+
+    fn affects_y(self) -> bool {
+        matches!(self, Anchor::NW | Anchor::N | Anchor::NE | Anchor::SE | Anchor::S | Anchor::SW)
+    }
+
+    fn is_left(self) -> bool { matches!(self, Anchor::NW | Anchor::W | Anchor::SW) }
+    fn is_right(self) -> bool { matches!(self, Anchor::NE | Anchor::E | Anchor::SE) }
+    fn is_top(self) -> bool { matches!(self, Anchor::NW | Anchor::N | Anchor::NE) }
+    fn is_bottom(self) -> bool { matches!(self, Anchor::SW | Anchor::S | Anchor::SE) }
+
+    /// Offset from the centre, for a box of `w` by `h`.
+    fn local(self, w: f32, h: f32) -> [f32; 2] {
+        let x = match self {
+            Anchor::NW | Anchor::W | Anchor::SW => -w / 2.,
+            Anchor::N | Anchor::S => 0.,
+            Anchor::NE | Anchor::E | Anchor::SE => w / 2.,
+        };
+        let y = match self {
+            Anchor::NW | Anchor::N | Anchor::NE => -h / 2.,
+            Anchor::W | Anchor::E => 0.,
+            Anchor::SW | Anchor::S | Anchor::SE => h / 2.,
+        };
+        [x, y]
+    }
+
+    fn cursor(self, rotation: f32) -> CursorStyle {
+        let [ux, uy] = self.local(2., 2.);
+        let [dx, dy] = rotate_vec([ux, uy], rotation);
+        let angle = dy.atan2(dx).rem_euclid(std::f32::consts::PI);
+        match ((angle / (std::f32::consts::PI / 4.)).round() as i32).rem_euclid(4) {
+            0 => CursorStyle::ResizeLeftRight,
+            1 => CursorStyle::ResizeUpLeftDownRight,
+            2 => CursorStyle::ResizeUpDown,
+            _ => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+}
+
+enum Hit {
+    Rotate,
+    Resize(Anchor),
+}
+
+#[derive(Clone, Copy)]
+enum DragKind {
+    Move,
+    Rotate { center: [f32; 2], start_angle: f32 },
+    Resize(Anchor),
+}
+
+struct HandDrag {
+    index: usize,
+    kind: DragKind,
+    start: Shape,
+    from: [f32; 2],
+    history: bool,
 }
 
 struct Editor {
@@ -51,6 +131,9 @@ struct Editor {
     tool: Tool,
     color: u32,
     width: f32,
+    filled: bool,
+    mosaic_level: f32,
+    blur_level: f32,
     fonts: Vec<String>,
     font: String,
     font_size: f32,
@@ -61,9 +144,19 @@ struct Editor {
     unsaved: bool,
     confirm_close: bool,
     error: Option<String>,
+    selected: Option<usize>,
+    hand_drag: Option<HandDrag>,
+    hover_cursor: CursorStyle,
+    editing_existing: bool,
+    /// Where the text being edited sat in the drawing order.
+    editing_index: Option<usize>,
+    can_copy: bool,
+    slider_bounds: Option<Bounds<Pixels>>,
+    slider_drag: bool,
+    slider_remembered: bool,
 }
 
-pub fn run(file: PathBuf) -> Result<()> {
+pub fn run(file: PathBuf, can_copy: bool) -> Result<()> {
     if has_extension() {
         emit(json!({"event": "annotating"}));
     }
@@ -81,7 +174,7 @@ pub fn run(file: PathBuf) -> Result<()> {
             ..window_options("Annotate", wanted, cx)
         };
         let opened = cx.open_window(options, move |window, cx| {
-            let editor = cx.new(|cx| Editor::new(image, fresh, cx));
+            let editor = cx.new(|cx| Editor::new(image, fresh, can_copy, cx));
             window.focus(&editor.read(cx).focus.clone(), cx);
             let weak = editor.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
@@ -114,8 +207,153 @@ pub fn run(file: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn supports_fill(tool: Tool) -> bool {
+    matches!(tool, Tool::Rect | Tool::RoundRect | Tool::Ellipse)
+}
+
+fn rotate_vec(vector: [f32; 2], angle: f32) -> [f32; 2] {
+    let (sin, cos) = angle.sin_cos();
+    [vector[0] * cos - vector[1] * sin, vector[0] * sin + vector[1] * cos]
+}
+
+fn handle_position(shape: &Shape, anchor: Anchor) -> [f32; 2] {
+    let center = shape.center();
+    let [_, _, w, h] = shape.bounds();
+    let offset = rotate_vec(anchor.local(w, h), shape.rotation);
+    [center[0] + offset[0], center[1] + offset[1]]
+}
+
+fn rotate_handle_position(shape: &Shape, scale: f32) -> [f32; 2] {
+    let center = shape.center();
+    let [_, _, _, h] = shape.bounds();
+    let offset = rotate_vec([0., -h / 2. - ROTATE_DISTANCE / scale.max(0.01)], shape.rotation);
+    [center[0] + offset[0], center[1] + offset[1]]
+}
+
+fn normalize_angle(angle: f32) -> f32 {
+    let mut angle = angle;
+    while angle > std::f32::consts::PI {
+        angle -= std::f32::consts::TAU;
+    }
+    while angle < -std::f32::consts::PI {
+        angle += std::f32::consts::TAU;
+    }
+    angle
+}
+
+/// Drag one handle of `start` to `at`, keeping the opposite side in place.
+fn resized_shape(start: &Shape, anchor: Anchor, at: [f32; 2]) -> Shape {
+    let mut shape = start.clone();
+    let [x, y, w, h] = start.bounds();
+    let center = [x + w / 2., y + h / 2.];
+    let mouse = rotate_vec([at[0] - center[0], at[1] - center[1]], -start.rotation);
+    if start.tool == Tool::Step {
+        let radius = match (anchor.affects_x(), anchor.affects_y()) {
+            (true, true) => ((mouse[0] * mouse[0] + mouse[1] * mouse[1]) / 2.).sqrt(),
+            (true, false) => mouse[0].abs(),
+            (false, true) => mouse[1].abs(),
+            (false, false) => 0.,
+        };
+        shape.width = ((radius - 10.) / 2.).clamp(1., 30.);
+        return shape;
+    }
+    let margin = start.stroke_margin();
+    let min_outer = 2. * margin + MIN_SIZE;
+    let (mut left, mut right) = (-w / 2., w / 2.);
+    let (mut top, mut bottom) = (-h / 2., h / 2.);
+    if w >= 0.5 && anchor.affects_x() {
+        if anchor.is_left() {
+            left = mouse[0].min(right - min_outer);
+        } else {
+            right = mouse[0].max(left + min_outer);
+        }
+    }
+    if h >= 0.5 && anchor.affects_y() {
+        if anchor.is_top() {
+            top = mouse[1].min(bottom - min_outer);
+        } else {
+            bottom = mouse[1].max(top + min_outer);
+        }
+    }
+    let middle = [(left + right) / 2., (top + bottom) / 2.];
+    let rotated_middle = rotate_vec(middle, start.rotation);
+    if start.tool == Tool::Text {
+        let scale = if anchor.affects_x() && anchor.affects_y() {
+            ((right - left) / w * (bottom - top) / h).sqrt()
+        } else if anchor.affects_x() {
+            (right - left) / w
+        } else if anchor.affects_y() {
+            (bottom - top) / h
+        } else {
+            1.
+        };
+        shape.font_size = (start.font_size * scale).clamp(8., 400.);
+        let probe = Shape { points: vec![[0., 0.]], ..shape.clone() };
+        let [_, _, new_w, new_h] = probe.bounds();
+        let corner = [
+            if anchor.is_left() { w / 2. - new_w } else if anchor.is_right() { -w / 2. } else { -new_w / 2. },
+            if anchor.is_top() { h / 2. - new_h } else if anchor.is_bottom() { -h / 2. } else { -new_h / 2. },
+        ];
+        let new_center = [corner[0] + new_w / 2., corner[1] + new_h / 2.];
+        let new_center = rotate_vec(new_center, start.rotation);
+        shape.points = vec![[
+            center[0] + new_center[0] - new_w / 2.,
+            center[1] + new_center[1] - new_h / 2.,
+        ]];
+        return shape;
+    }
+    let inner_w = w - 2. * margin;
+    let inner_h = h - 2. * margin;
+    let new_left = left + margin;
+    let new_right = right - margin;
+    let new_top = top + margin;
+    let new_bottom = bottom - margin;
+    for point in &mut shape.points {
+        let v = [point[0] - center[0], point[1] - center[1]];
+        let nx = if inner_w >= 0.5 {
+            let u = (v[0] + inner_w / 2.) / inner_w;
+            new_left + u * (new_right - new_left)
+        } else {
+            v[0]
+        };
+        let ny = if inner_h >= 0.5 {
+            let u = (v[1] + inner_h / 2.) / inner_h;
+            new_top + u * (new_bottom - new_top)
+        } else {
+            v[1]
+        };
+        point[0] = center[0] + rotated_middle[0] + nx - middle[0];
+        point[1] = center[1] + rotated_middle[1] + ny - middle[1];
+    }
+    shape
+}
+
+fn filled_shape_icon(tool: Tool) -> (&'static str, &'static str) {
+    match tool {
+        Tool::RoundRect => ("round-rect", "round-rect-solid"),
+        Tool::Ellipse => ("ellipse", "ellipse-solid"),
+        _ => ("rect", "rect-solid"),
+    }
+}
+
+fn floating_group(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded_3xl()
+        .bg(rgb(PANEL))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 impl Editor {
-    fn new(image: RgbaImage, unsaved: bool, cx: &mut Context<Self>) -> Self {
+    fn new(image: RgbaImage, unsaved: bool, can_copy: bool, cx: &mut Context<Self>) -> Self {
         let mut fonts = cx.text_system().all_font_names();
         fonts.retain(|name| !name.starts_with('.'));
         fonts.sort();
@@ -124,6 +362,7 @@ impl Editor {
             .into_iter()
             .find(|name| fonts.iter().any(|font| font == name))
             .unwrap_or("sans-serif");
+        let config = Config::load();
         Self {
             focus: cx.focus_handle(),
             picture: to_gpui(image.clone()),
@@ -137,6 +376,9 @@ impl Editor {
             tool: Tool::Arrow,
             color: COLORS[0],
             width: 4.,
+            filled: false,
+            mosaic_level: config.pixelate_level,
+            blur_level: config.blur_level,
             font: font.into(),
             fonts,
             font_size: 32.,
@@ -145,6 +387,15 @@ impl Editor {
             unsaved,
             confirm_close: false,
             error: None,
+            selected: None,
+            hand_drag: None,
+            hover_cursor: CursorStyle::Arrow,
+            editing_existing: false,
+            editing_index: None,
+            can_copy,
+            slider_bounds: None,
+            slider_drag: false,
+            slider_remembered: false,
         }
     }
 
@@ -174,12 +425,20 @@ impl Editor {
     /// Finish the shape or the text in progress.
     fn commit(&mut self) {
         self.marked = None;
+        let editing = std::mem::take(&mut self.editing_existing);
+        let editing_index = self.editing_index.take();
         if let Some(shape) = self.current.take().filter(Shape::is_visible) {
-            self.remember();
-            if shape.tool == Tool::Crop {
-                self.drawing.crop = Some(shape.rect());
+            if editing {
+                // The undo state was saved before the old text was taken out.
+                let index = editing_index.unwrap_or(self.drawing.shapes.len()).min(self.drawing.shapes.len());
+                self.drawing.shapes.insert(index, shape);
             } else {
-                self.drawing.shapes.push(shape);
+                self.remember();
+                if shape.tool == Tool::Crop {
+                    self.drawing.crop = Some(shape.rect());
+                } else {
+                    self.drawing.shapes.push(shape);
+                }
             }
         }
     }
@@ -191,13 +450,20 @@ impl Editor {
             to.push(std::mem::replace(&mut self.drawing, drawing));
             self.unsaved = true;
         }
+        self.selected = None;
+        self.hand_drag = None;
+        self.editing_existing = false;
+        self.editing_index = None;
         self.changed(cx);
+    }
+
+    fn flatten(&self) -> Result<RgbaImage> {
+        draw::flatten(&self.image, &self.drawing.shapes, self.drawing.crop)
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit();
-        let result = draw::flatten(&self.image, &self.drawing.shapes, self.drawing.crop)
-            .and_then(|image| draw::save_screenshot(&image));
+        let result = self.flatten().and_then(|image| draw::save_screenshot(&image));
         match result {
             Ok(path) => {
                 emit_saved(&path, "image");
@@ -210,18 +476,340 @@ impl Editor {
         }
     }
 
-    fn to_image(&self, position: Point<Pixels>) -> [f32; 2] {
+    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit();
+        let result = self.flatten().and_then(|image| self.put_on_clipboard(&image));
+        match result {
+            Ok(()) => window.remove_window(),
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                self.changed(cx);
+            }
+        }
+    }
+
+    /// GPUI cannot put images on the Wayland clipboard, so the extension does it.
+    fn put_on_clipboard(&self, image: &RgbaImage) -> Result<()> {
+        anyhow::ensure!(
+            self.can_copy,
+            "Copying needs the GNOME extension. If it is installed, log out and in to update it."
+        );
+        let dir = dirs::runtime_dir().context("no runtime folder")?.join(TEMP_FOLDER);
+        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let file = dir.join(format!("copy-{}.png", std::process::id()));
+        draw::save(image, &file)?;
+        emit(json!({"event": "copy", "file": file}));
+        // The extension reads the file before it answers.
+        let mut line = String::new();
+        let answer = std::io::stdin().read_line(&mut line).context("cannot copy to the clipboard");
+        let _ = std::fs::remove_file(&file);
+        answer?;
+        anyhow::ensure!(!line.is_empty(), "cannot copy to the clipboard");
+        Ok(())
+    }
+
+    fn active_tool(&self) -> Tool {
+        if self.tool == Tool::Move {
+            self.selected
+                .and_then(|index| self.drawing.shapes.get(index))
+                .map_or(Tool::Move, |shape| shape.tool)
+        } else {
+            self.tool
+        }
+    }
+
+    fn active_level(&self) -> f32 {
+        match self.active_tool() {
+            Tool::Blur => self.blur_level,
+            Tool::Pixelate => self.mosaic_level,
+            _ => 5.,
+        }
+    }
+
+    fn sync_from_selected(&mut self) {
+        if let Some(shape) = self.selected.and_then(|index| self.drawing.shapes.get(index)).cloned() {
+            self.color = shape.color;
+            self.width = shape.width;
+            self.font = shape.font;
+            self.font_size = shape.font_size;
+            if supports_fill(shape.tool) {
+                self.filled = shape.filled;
+            }
+            if shape.tool == Tool::Pixelate {
+                self.mosaic_level = shape.level;
+            }
+            if shape.tool == Tool::Blur {
+                self.blur_level = shape.level;
+            }
+        }
+    }
+
+    /// Change the chosen shape and/or the text being made.
+    fn edit_style(&mut self, mut edit: impl FnMut(&mut Shape), cx: &mut Context<Self>) {
+        if let Some(index) = self.selected.filter(|index| *index < self.drawing.shapes.len()) {
+            self.remember();
+            edit(&mut self.drawing.shapes[index]);
+        }
+        if let Some(shape) = &mut self.current {
+            edit(shape);
+        }
+        self.changed(cx);
+    }
+
+    fn select(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.selected = index;
+        self.hand_drag = None;
+        self.slider_remembered = false;
+        if index.is_some() {
+            self.sync_from_selected();
+        }
+        self.changed(cx);
+    }
+
+    fn hit_shape(&self, at: [f32; 2]) -> Option<usize> {
+        let reach = 4. / self.view.1.max(0.01);
+        self.drawing.shapes.iter().enumerate().rev().find_map(|(index, shape)| {
+            shape.hits(at, reach).then_some(index)
+        })
+    }
+
+    fn hit_selected_handle(&self, at: [f32; 2]) -> Option<Hit> {
+        let shape = self.selected.and_then(|index| self.drawing.shapes.get(index))?;
+        let reach = 9. / self.view.1.max(0.01);
+        let distance = |point: [f32; 2]| (at[0] - point[0]).hypot(at[1] - point[1]);
+        if distance(rotate_handle_position(shape, self.view.1)) <= reach {
+            return Some(Hit::Rotate);
+        }
+        let mut nearest: Option<(f32, Anchor)> = None;
+        for anchor in Anchor::ALL {
+            let distance = distance(handle_position(shape, anchor));
+            if distance <= reach && nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, anchor));
+            }
+        }
+        nearest.map(|(_, anchor)| Hit::Resize(anchor))
+    }
+
+    fn update_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.tool != Tool::Move {
+            return;
+        }
+        let at = self.to_image_raw(position);
+        let cursor = match self.hit_selected_handle(at) {
+            Some(Hit::Rotate) => CursorStyle::PointingHand,
+            Some(Hit::Resize(anchor)) => {
+                let rotation = self
+                    .selected
+                    .and_then(|index| self.drawing.shapes.get(index))
+                    .map_or(0., |shape| shape.rotation);
+                anchor.cursor(rotation)
+            }
+            None if self.view.0.contains(&position) && self.hit_shape(at).is_some() => CursorStyle::OpenHand,
+            None => CursorStyle::Arrow,
+        };
+        if cursor != self.hover_cursor {
+            self.hover_cursor = cursor;
+            cx.notify();
+        }
+    }
+
+    fn to_image_raw(&self, position: Point<Pixels>) -> [f32; 2] {
         let (bounds, scale) = self.view;
-        let clamp = |v: Pixels, max: u32| (f32::from(v) / scale).clamp(0., max as f32);
         [
-            clamp(position.x - bounds.left(), self.image.width()),
-            clamp(position.y - bounds.top(), self.image.height()),
+            f32::from(position.x - bounds.left()) / scale,
+            f32::from(position.y - bounds.top()) / scale,
         ]
+    }
+
+    fn to_image(&self, position: Point<Pixels>) -> [f32; 2] {
+        let at = self.to_image_raw(position);
+        [
+            at[0].clamp(0., self.image.width() as f32),
+            at[1].clamp(0., self.image.height() as f32),
+        ]
+    }
+
+    fn begin_text_edit(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.drawing.shapes.get(index).is_none_or(|shape| shape.tool != Tool::Text) {
+            return;
+        }
+        self.remember();
+        let shape = self.drawing.shapes.remove(index);
+        self.current = Some(shape);
+        self.editing_existing = true;
+        self.editing_index = Some(index);
+        self.selected = None;
+        self.hand_drag = None;
+        self.tool = Tool::Text;
+        self.font_menu = false;
+        self.hover_cursor = CursorStyle::Arrow;
+        self.changed(cx);
+    }
+
+    fn apply_hand_drag(&mut self, at: [f32; 2], cx: &mut Context<Self>) {
+        let Some(drag) = self.hand_drag.as_ref() else {
+            return;
+        };
+        let (index, kind, start, from, history) = (drag.index, drag.kind, drag.start.clone(), drag.from, drag.history);
+        let updated = match kind {
+            DragKind::Move => {
+                let (dx, dy) = (at[0] - from[0], at[1] - from[1]);
+                if dx == 0. && dy == 0. {
+                    return;
+                }
+                let mut shape = start;
+                for point in &mut shape.points {
+                    point[0] += dx;
+                    point[1] += dy;
+                }
+                shape
+            }
+            DragKind::Rotate { center, start_angle } => {
+                let angle = (at[1] - center[1]).atan2(at[0] - center[0]);
+                let rotation = normalize_angle(start.rotation + angle - start_angle);
+                let mut shape = start;
+                shape.rotation = rotation;
+                shape
+            }
+            DragKind::Resize(anchor) => resized_shape(&start, anchor, at),
+        };
+        if !history {
+            self.remember();
+            if let Some(drag) = self.hand_drag.as_mut() {
+                drag.history = true;
+            }
+        }
+        if let Some(shape) = self.drawing.shapes.get_mut(index) {
+            *shape = updated;
+        }
+        self.changed(cx);
+    }
+
+    fn slider_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.slider_drag = true;
+        self.slider_remembered = false;
+        self.set_level_from_x(event.position.x, cx);
+    }
+
+    fn slider_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slider_drag && event.pressed_button == Some(MouseButton::Left) {
+            self.set_level_from_x(event.position.x, cx);
+        }
+    }
+
+    fn slider_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.slider_drag {
+            return;
+        }
+        self.slider_drag = false;
+        self.slider_remembered = false;
+        self.persist_levels();
+        cx.notify();
+    }
+
+    fn root_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slider_drag && event.pressed_button == Some(MouseButton::Left) {
+            self.set_level_from_x(event.position.x, cx);
+        }
+    }
+
+    fn root_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slider_drag {
+            self.slider_up(event, window, cx);
+        }
+    }
+
+    fn set_level_from_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.slider_bounds else {
+            return;
+        };
+        let width = f32::from(bounds.size.width);
+        if width <= 0. {
+            return;
+        }
+        let fraction = (f32::from(x - bounds.left()) / width).clamp(0., 1.);
+        self.set_active_level(1. + fraction * 9., cx);
+    }
+
+    fn set_active_level(&mut self, value: f32, cx: &mut Context<Self>) {
+        let value = value.clamp(1., 10.);
+        match self.active_tool() {
+            Tool::Pixelate => self.mosaic_level = value,
+            Tool::Blur => self.blur_level = value,
+            _ => return,
+        }
+        if let Some(index) = self.selected.filter(|index| *index < self.drawing.shapes.len()) {
+            if !self.slider_remembered {
+                self.remember();
+                self.slider_remembered = true;
+            }
+            self.drawing.shapes[index].level = value;
+        }
+        if let Some(shape) = &mut self.current {
+            if matches!(shape.tool, Tool::Pixelate | Tool::Blur) {
+                shape.level = value;
+            }
+        }
+        self.changed(cx);
+    }
+
+    fn persist_levels(&mut self) {
+        let mut config = Config::load();
+        config.pixelate_level = self.mosaic_level;
+        config.blur_level = self.blur_level;
+        if let Err(error) = config.save() {
+            eprintln!("gnome-capt: {error:#}");
+        }
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.font_menu = false;
+        if self.tool == Tool::Move {
+            let at = self.to_image_raw(event.position);
+            if let Some(hit) = self.hit_selected_handle(at) {
+                let Some(index) = self.selected else { return };
+                let start = self.drawing.shapes[index].clone();
+                let kind = match hit {
+                    Hit::Rotate => DragKind::Rotate {
+                        center: start.center(),
+                        start_angle: (at[1] - start.center()[1]).atan2(at[0] - start.center()[0]),
+                    },
+                    Hit::Resize(anchor) => DragKind::Resize(anchor),
+                };
+                self.hover_cursor = match hit {
+                    Hit::Rotate => CursorStyle::PointingHand,
+                    Hit::Resize(anchor) => anchor.cursor(start.rotation),
+                };
+                self.hand_drag = Some(HandDrag { index, kind, start, from: at, history: false });
+                cx.notify();
+                return;
+            }
+            if !self.view.0.contains(&event.position) {
+                self.select(None, cx);
+                return;
+            }
+            if let Some(index) = self.hit_shape(at) {
+                let was_selected = self.selected == Some(index);
+                let is_text = self.drawing.shapes[index].tool == Tool::Text;
+                if was_selected && is_text && event.click_count >= 2 {
+                    self.begin_text_edit(index, cx);
+                    return;
+                }
+                self.selected = Some(index);
+                self.slider_remembered = false;
+                self.sync_from_selected();
+                let start = self.drawing.shapes[index].clone();
+                self.hand_drag = Some(HandDrag { index, kind: DragKind::Move, start, from: at, history: false });
+                self.hover_cursor = CursorStyle::ClosedHand;
+                self.changed(cx);
+            } else {
+                self.select(None, cx);
+                self.update_hover(event.position, cx);
+            }
+            return;
+        }
         let was_typing = self.current.is_some();
         self.commit();
         self.changed(cx);
@@ -230,21 +818,37 @@ impl Editor {
             return;
         }
         let at = self.to_image(event.position);
-        self.current = Some(Shape {
-            tool: self.tool,
-            points: vec![at],
-            color: self.color,
-            width: self.width,
-            text: String::new(),
-            font: self.font.clone(),
-            font_size: self.font_size,
-        });
+        let mut shape = Shape::new(self.tool, at, self.color, self.width, self.font.clone(), self.font_size);
+        shape.filled = self.filled;
+        shape.level = match self.tool {
+            Tool::Pixelate => self.mosaic_level,
+            Tool::Blur => self.blur_level,
+            _ => 5.,
+        };
+        self.current = Some(shape);
         if self.tool == Tool::Step {
             self.commit();
         }
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slider_drag {
+            return;
+        }
+        if self.tool == Tool::Move {
+            if let Some(kind) = self.hand_drag.as_ref().map(|drag| drag.kind) {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    let at = match kind {
+                        DragKind::Move => self.to_image(event.position),
+                        DragKind::Rotate { .. } | DragKind::Resize(_) => self.to_image_raw(event.position),
+                    };
+                    self.apply_hand_drag(at, cx);
+                }
+            } else {
+                self.update_hover(event.position, cx);
+            }
+            return;
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -259,7 +863,16 @@ impl Editor {
         self.changed(cx);
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slider_drag {
+            return;
+        }
+        if self.tool == Tool::Move {
+            self.hand_drag = None;
+            self.update_hover(event.position, cx);
+            cx.notify();
+            return;
+        }
         if self.current.as_ref().is_some_and(|shape| shape.tool != Tool::Text) {
             self.commit();
             self.changed(cx);
@@ -273,10 +886,27 @@ impl Editor {
             match key {
                 "z" => self.step_history(!modifiers.shift, cx),
                 "s" => self.save(window, cx),
+                "c" => self.copy(window, cx),
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         self.replace_text_in_range(None, &text, window, cx);
                     }
+                }
+                _ => return,
+            }
+        } else if self.tool == Tool::Move {
+            match key {
+                "enter" if self.selected.is_some_and(|index| {
+                    self.drawing.shapes.get(index).is_some_and(|shape| shape.tool == Tool::Text)
+                }) => {
+                    if let Some(index) = self.selected {
+                        self.begin_text_edit(index, cx);
+                    }
+                }
+                "escape" => {
+                    self.selected = None;
+                    self.hand_drag = None;
+                    self.changed(cx);
                 }
                 _ => return,
             }
@@ -345,79 +975,75 @@ impl Editor {
             );
             paint_around(bounds, hole, window);
         }
+        if self.tool == Tool::Move {
+            self.paint_selection(bounds, scale, window);
+        }
     }
 
-    fn tool_options(&self, cx: &mut Context<Self>) -> Div {
-        let is_text = self.tool == Tool::Text;
-        let colors = COLORS.into_iter().enumerate().map(|(i, color)| {
-            div()
-                .id(("color", i))
-                .size(px(24.))
-                .rounded_full()
-                .cursor_pointer()
-                .bg(rgb(color))
-                .border_2()
-                .border_color(if self.color == color { rgb(TEXT) } else { rgb(RAISED) })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.color = color;
-                    if let Some(shape) = &mut this.current {
-                        shape.color = color;
-                    }
-                    this.changed(cx);
-                }))
-        });
-        let resize = |id: &'static str, label: &'static str, step: f32| {
-            filled(id, RAISED).child(label).on_click(cx.listener(move |this, _, _, cx| {
-                if this.tool == Tool::Text {
-                    this.font_size = (this.font_size + step * 4.).clamp(8., 200.);
-                } else {
-                    this.width = (this.width + step).clamp(1., 30.);
-                }
-                if let Some(shape) = &mut this.current {
-                    (shape.font_size, shape.width) = (this.font_size, this.width);
-                }
-                this.changed(cx);
-            }))
+    fn paint_selection(&self, bounds: Bounds<Pixels>, scale: f32, window: &mut Window) {
+        let Some(shape) = self.selected.and_then(|index| self.drawing.shapes.get(index)) else {
+            return;
         };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .pb_2()
-            .bg(rgb(PANEL))
-            .children(colors)
-            .child(div().w_4())
-            .child(if is_text { "Font size" } else { "Thickness" })
-            .child(resize("smaller", "−", -1.))
-            .child(format!("{}", if is_text { self.font_size } else { self.width }))
-            .child(resize("larger", "+", 1.))
-            .when(is_text, |bar| {
-                bar.child(div().w_4()).child(
-                    div()
-                        .relative()
-                        .child(
-                            filled("font", RAISED).child(self.font.clone()).child("▾").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.font_menu = !this.font_menu;
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .when(self.font_menu, |anchor| anchor.child(self.font_list(cx))),
-                )
-            })
-            .when(self.drawing.crop.is_some(), |bar| {
-                bar.child(filled("reset-crop", RAISED).child("Remove crop").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.remember();
-                        this.drawing.crop = None;
-                        this.changed(cx);
-                    },
-                )))
-            })
-            .children(self.error.clone().map(|error| div().text_color(rgb(0xff7b63)).child(error)))
+        let center = shape.center();
+        let [_, _, w, h] = shape.bounds();
+        let to_screen = |at: [f32; 2]| {
+            bounds.origin + point(px(at[0] * scale), px(at[1] * scale))
+        };
+        let corner = |local: [f32; 2]| {
+            let offset = rotate_vec(local, shape.rotation);
+            to_screen([center[0] + offset[0], center[1] + offset[1]])
+        };
+        let corners = [
+            corner([-w / 2., -h / 2.]),
+            corner([w / 2., -h / 2.]),
+            corner([w / 2., h / 2.]),
+            corner([-w / 2., h / 2.]),
+        ];
+        let mut outline_path = PathBuilder::stroke(px(1.5));
+        outline_path.move_to(corners[0]);
+        for corner in &corners[1..] {
+            outline_path.line_to(*corner);
+        }
+        outline_path.close();
+        if let Ok(path) = outline_path.build() {
+            window.paint_path(path, rgb(ACCENT));
+        }
+        let top = corner([0., -h / 2.]);
+        let rotate_point = rotate_handle_position(shape, scale);
+        let rotate_screen = to_screen(rotate_point);
+        let mut connector = PathBuilder::stroke(px(1.5));
+        connector.move_to(top);
+        connector.line_to(rotate_screen);
+        if let Ok(path) = connector.build() {
+            window.paint_path(path, rgb(ACCENT));
+        }
+        for anchor in Anchor::ALL {
+            let screen = to_screen(handle_position(shape, anchor));
+            let handle = Bounds::centered_at(screen, size(px(9.), px(9.)));
+            window.paint_quad(fill(handle, rgb(TEXT)).corner_radii(px(2.)));
+        }
+        let knob = Bounds::centered_at(rotate_screen, size(px(12.), px(12.)));
+        window.paint_quad(fill(knob, rgb(ACCENT)).corner_radii(px(6.)));
+    }
+
+    fn paint_slider(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let fraction = ((self.active_level() - 1.) / 9.).clamp(0., 1.);
+        let track = Bounds::new(
+            point(bounds.origin.x, bounds.origin.y + bounds.size.height / 2. - px(2.)),
+            size(bounds.size.width, px(4.)),
+        );
+        window.paint_quad(fill(track, rgb(RAISED)).corner_radii(px(2.)));
+        let filled = Bounds::new(
+            track.origin,
+            size(px(f32::from(track.size.width) * fraction), track.size.height),
+        );
+        window.paint_quad(fill(filled, rgb(ACCENT)).corner_radii(px(2.)));
+        let knob_start = bounds.origin.x + px(f32::from(bounds.size.width) * fraction);
+        let knob = Bounds::centered_at(
+            point(knob_start, bounds.origin.y + bounds.size.height / 2.),
+            size(px(14.), px(14.)),
+        );
+        window.paint_quad(fill(knob, rgb(TEXT)).corner_radii(px(7.)));
     }
 
     fn font_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -429,9 +1055,7 @@ impl Editor {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.font = font.clone();
                     this.font_menu = false;
-                    if let Some(shape) = &mut this.current {
-                        shape.font = font.clone();
-                    }
+                    this.edit_style(|shape| shape.font = font.clone(), cx);
                     window.focus(&this.focus, cx);
                     this.changed(cx);
                 }))
@@ -440,8 +1064,8 @@ impl Editor {
             div()
                 .id("fonts")
                 .absolute()
-                .top(px(36.))
-                .left_0()
+                .bottom(px(36.))
+                .right_0()
                 .w(px(280.))
                 .h(px(320.))
                 .p_1()
@@ -456,6 +1080,242 @@ impl Editor {
                 .children(rows),
         )
     }
+
+    fn main_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let active = self.active_tool();
+        let show_colors = !matches!(active, Tool::Move | Tool::Crop | Tool::Pixelate | Tool::Blur);
+        let show_thickness = matches!(
+            active,
+            Tool::Arrow | Tool::Line | Tool::Pen | Tool::Highlighter
+                | Tool::Rect | Tool::RoundRect | Tool::Ellipse | Tool::Step
+        );
+        let show_text = active == Tool::Text;
+        let show_edit_text = self.tool == Tool::Move
+            && self.selected.is_some_and(|index| {
+                self.drawing.shapes.get(index).is_some_and(|shape| shape.tool == Tool::Text)
+            });
+        let show_remove_crop = self.drawing.crop.is_some();
+        if !(show_colors || show_thickness || show_text || show_edit_text || show_remove_crop) {
+            return None;
+        }
+        let mut bar = floating_group("main-controls");
+        if show_colors {
+            let colors = COLORS.into_iter().enumerate().map(|(i, color)| {
+                div()
+                    .id(("color", i))
+                    .size(px(24.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(rgb(color))
+                    .border_2()
+                    .border_color(if self.color == color { rgb(TEXT) } else { rgb(RAISED) })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.color = color;
+                        this.edit_style(|shape| shape.color = color, cx);
+                    }))
+            });
+            bar = bar.children(colors);
+        }
+        if show_colors && (show_thickness || show_text) {
+            bar = bar.child(div().w_2());
+        }
+        if show_thickness {
+            let resize = |id: &'static str, label: &'static str, step: f32| {
+                filled(id, RAISED).child(label).on_click(cx.listener(move |this, _, _, cx| {
+                    let value = (this.width + step).clamp(1., 30.);
+                    this.width = value;
+                    this.edit_style(|shape| shape.width = value, cx);
+                }))
+            };
+            bar = bar
+                .child("Thickness")
+                .child(resize("smaller", "−", -1.))
+                .child(format!("{}", self.width))
+                .child(resize("larger", "+", 1.));
+        }
+        if show_text {
+            let resize = |id: &'static str, label: &'static str, step: f32| {
+                filled(id, RAISED).child(label).on_click(cx.listener(move |this, _, _, cx| {
+                    let value = (this.font_size + step * 4.).clamp(8., 200.);
+                    this.font_size = value;
+                    this.edit_style(|shape| shape.font_size = value, cx);
+                }))
+            };
+            bar = bar
+                .child("Font size")
+                .child(resize("smaller", "−", -1.))
+                .child(format!("{}", self.font_size))
+                .child(resize("larger", "+", 1.))
+                .child(div().w_2())
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            filled("font", RAISED).child(self.font.clone()).child("▾").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.font_menu = !this.font_menu;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .when(self.font_menu, |anchor| anchor.child(self.font_list(cx))),
+                );
+        }
+        if show_edit_text {
+            bar = bar.child(filled("edit-text", RAISED).child("Edit text").on_click(cx.listener(
+                |this, _, window, cx| {
+                    if let Some(index) = this.selected {
+                        this.begin_text_edit(index, cx);
+                        window.focus(&this.focus, cx);
+                    }
+                },
+            )));
+        }
+        if show_remove_crop {
+            bar = bar.child(filled("reset-crop", RAISED).child("Remove crop").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.remember();
+                    this.drawing.crop = None;
+                    this.changed(cx);
+                },
+            )));
+        }
+        Some(bar)
+    }
+
+    fn fill_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let active = self.active_tool();
+        if !supports_fill(active) {
+            return None;
+        }
+        let (outline, solid) = filled_shape_icon(active);
+        Some(
+            div()
+                .id("fill-controls")
+                .occlude()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .p_1()
+                .rounded_3xl()
+                .bg(rgb(PANEL))
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon_button(outline, "Transparent inside", !self.filled).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.filled = false;
+                        this.edit_style(|shape| {
+                            if supports_fill(shape.tool) {
+                                shape.filled = false;
+                            }
+                        }, cx);
+                    },
+                )))
+                .child(icon_button(solid, "Solid inside", self.filled).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.filled = true;
+                        this.edit_style(|shape| {
+                            if supports_fill(shape.tool) {
+                                shape.filled = true;
+                            }
+                        }, cx);
+                    },
+                ))),
+        )
+    }
+
+    fn level_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let active = self.active_tool();
+        if !matches!(active, Tool::Pixelate | Tool::Blur) {
+            return None;
+        }
+        let label = if active == Tool::Blur { "Blur" } else { "Mosaic" };
+        let level = self.active_level();
+        let entity = cx.entity();
+        let track = canvas(
+            {
+                let entity = entity.clone();
+                move |bounds, _, cx| {
+                    entity.update(cx, |this, _| this.slider_bounds = Some(bounds));
+                }
+            },
+            move |bounds, _, window, cx| {
+                entity.update(cx, |this, _| this.paint_slider(bounds, window));
+            },
+        )
+        .size_full();
+        Some(
+            div()
+                .id("level-controls")
+                .occlude()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_3xl()
+                .bg(rgb(PANEL))
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_up))
+                .child(label)
+                .child(
+                    div()
+                        .id("level-track")
+                        .relative()
+                        .w(px(180.))
+                        .h(px(20.))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::slider_down))
+                        .on_mouse_move(cx.listener(Self::slider_move))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_up))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::slider_up))
+                        .child(track),
+                )
+                .child(div().w(px(24.)).child(format!("{}", level.round()))),
+        )
+    }
+
+    fn floating_controls(&self, cx: &mut Context<Self>) -> Div {
+        let mut groups: Vec<AnyElement> = Vec::new();
+        if let Some(bar) = self.main_controls(cx) {
+            groups.push(bar.into_any_element());
+        }
+        if let Some(bar) = self.fill_controls(cx) {
+            groups.push(bar.into_any_element());
+        }
+        if let Some(bar) = self.level_controls(cx) {
+            groups.push(bar.into_any_element());
+        }
+        if let Some(error) = &self.error {
+            groups.push(
+                div()
+                    .id("annotation-error")
+                    .occlude()
+                    .px_3()
+                    .py_1()
+                    .rounded_xl()
+                    .bg(rgb(PANEL))
+                    .text_color(rgb(0xff7b63))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        div()
+            .absolute()
+            .bottom(px(14.))
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .children(groups)
+    }
 }
 
 /// Darken `outer` except for `hole`.
@@ -465,7 +1325,7 @@ pub fn paint_around(outer: Bounds<Pixels>, hole: Bounds<Pixels>, window: &mut Wi
         (outer.origin, point(outer.right(), hole.top())),
         (point(outer.left(), hole.bottom()), point(outer.right(), outer.bottom())),
         (point(outer.left(), hole.top()), point(hole.left(), hole.bottom())),
-        (point(hole.right(), hole.top()), point(outer.right(), hole.bottom())),
+        (point(hole.right(), hole.top()), point(outer.right(), outer.bottom())),
     ] {
         window.paint_quad(fill(Bounds::from_corners(from, to), rgba(0x00000099)));
     }
@@ -478,7 +1338,13 @@ impl Render for Editor {
             .map(|(tool, name, tip)| {
                 no_drag(icon_button(name, tip, self.tool == tool)).on_click(cx.listener(move |this, _, _, cx| {
                     this.commit();
+                    if tool != this.tool {
+                        this.selected = None;
+                        this.hand_drag = None;
+                        this.slider_remembered = false;
+                    }
                     this.tool = tool;
+                    this.hover_cursor = CursorStyle::Arrow;
                     this.font_menu = false;
                     this.changed(cx);
                 }))
@@ -491,8 +1357,17 @@ impl Render for Editor {
         };
         let entity = cx.entity();
         let resizable = !window.is_maximized() && !window.is_fullscreen();
+        let floating = self.floating_controls(cx);
+        let canvas_cursor = if self.tool == Tool::Move {
+            self.hover_cursor
+        } else if self.tool == Tool::Text {
+            CursorStyle::IBeam
+        } else {
+            CursorStyle::Crosshair
+        };
 
         div()
+            .id("editor")
             .size_full()
             .relative()
             .flex()
@@ -502,6 +1377,9 @@ impl Render for Editor {
             .text_sm()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_move(cx.listener(Self::root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .child(
                 header()
                     .children(tools)
@@ -515,6 +1393,14 @@ impl Render for Editor {
                             .on_click(cx.listener(|this, _, _, cx| this.step_history(false, cx))),
                     )
                     .child(
+                        no_drag(button("copy", false))
+                            .px_3()
+                            .child("Copy")
+                            .aria_label("Copy to clipboard")
+                            .tooltip(|_, cx| tip_view("Copy to clipboard (Ctrl+C)", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
+                    )
+                    .child(
                         no_drag(button("save", true))
                             .px_4()
                             .child("Save")
@@ -526,14 +1412,13 @@ impl Render for Editor {
                         }
                     }))),
             )
-            .child(self.tool_options(cx))
             .child(
                 div()
                     .id("canvas")
                     .flex_1()
                     .min_h_0()
                     .p_4()
-                    .cursor(if self.tool == Tool::Text { CursorStyle::IBeam } else { CursorStyle::Crosshair })
+                    .cursor(canvas_cursor)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -553,6 +1438,7 @@ impl Render for Editor {
                         .size_full(),
                     ),
             )
+            .child(floating)
             .when(resizable, |root| root.children(resize_edges()))
     }
 }
@@ -664,10 +1550,41 @@ impl EntityInputHandler for Editor {
 
 #[cfg(test)]
 mod tests {
+    use super::{Anchor, resized_shape};
+    use crate::draw::{Shape, Tool};
+    use gpui::CursorStyle;
+
     #[test]
     fn utf16_offsets_become_byte_offsets() {
         let text = "aế😀b";
         let offsets: Vec<_> = [0, 1, 2, 4, 5, 9].map(|n| super::byte_offset(text, n)).into();
         assert_eq!(offsets, [0, 1, 4, 8, 9, 9]);
+    }
+
+    #[test]
+    fn resizing_keeps_the_opposite_side() {
+        let shape = Shape::new(Tool::Rect, [10., 20.], 0xff0000, 4., "sans".into(), 30.);
+        let mut shape = Shape { points: vec![[10., 20.], [50., 60.]], ..shape };
+        let resized = resized_shape(&shape, Anchor::SE, [70., 80.]);
+        assert_eq!(resized.bounds(), [8., 18., 62., 62.]);
+        shape.rotation = std::f32::consts::FRAC_PI_2;
+        let resized = resized_shape(&shape, Anchor::SE, [40., 100.]);
+        let center = resized.center();
+        let [_, _, w, h] = resized.bounds();
+        let corner = |offset: [f32; 2]| {
+            let [dx, dy] = super::rotate_vec(offset, resized.rotation);
+            [center[0] + dx, center[1] + dy]
+        };
+        let nw = corner([-w / 2., -h / 2.]);
+        let se = corner([w / 2., h / 2.]);
+        assert!((nw[0] - 52.).abs() < 0.01 && (nw[1] - 18.).abs() < 0.01, "{nw:?}");
+        assert!((se[0] - 40.).abs() < 0.01 && (se[1] - 100.).abs() < 0.01, "{se:?}");
+    }
+
+    #[test]
+    fn cursor_follows_the_rotated_handle() {
+        assert_eq!(Anchor::E.cursor(0.), CursorStyle::ResizeLeftRight);
+        assert_eq!(Anchor::E.cursor(std::f32::consts::FRAC_PI_2), CursorStyle::ResizeUpDown);
+        assert_eq!(Anchor::SE.cursor(0.), CursorStyle::ResizeUpLeftDownRight);
     }
 }
