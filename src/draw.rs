@@ -22,7 +22,14 @@ pub enum Tool {
     Ellipse,
     Text,
     Step,
-    Pixelate,
+}
+
+/// What fills the inside of an area shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fill {
+    Transparent,
+    Solid,
+    Mosaic,
     Blur,
 }
 
@@ -36,8 +43,10 @@ pub struct Shape {
     pub text: String,
     pub font: String,
     pub font_size: f32,
-    /// Solid inside for shapes that enclose an area.
-    pub filled: bool,
+    /// How the inside of an area shape is filled.
+    pub fill: Fill,
+    /// Whether the shape keeps its outline. Only mosaic and blur fills can drop it.
+    pub border: bool,
     /// Clockwise radians around the centre of `bounds`.
     pub rotation: f32,
     /// Strength of pixelate or blur, from 1 to 10.
@@ -54,7 +63,8 @@ impl Shape {
             text: String::new(),
             font,
             font_size,
-            filled: false,
+            fill: Fill::Transparent,
+            border: true,
             rotation: 0.,
             level: 5.,
         }
@@ -68,6 +78,9 @@ impl Shape {
 
     /// How far the visible stroke reaches outside the stored points.
     pub fn stroke_margin(&self) -> f32 {
+        if self.has_effect() && !self.border {
+            return 0.;
+        }
         match self.tool {
             Tool::Line | Tool::Pen | Tool::Rect | Tool::RoundRect | Tool::Ellipse => self.width / 2.,
             Tool::Arrow => self.width * 2. + 3.,
@@ -118,7 +131,7 @@ impl Shape {
         let [x, y, w, h] = self.bounds();
         match self.tool {
             Tool::Move | Tool::Crop => false,
-            Tool::Rect | Tool::RoundRect | Tool::Text | Tool::Pixelate | Tool::Blur => {
+            Tool::Rect | Tool::RoundRect | Tool::Text => {
                 local[0] >= x - reach
                     && local[0] <= x + w + reach
                     && local[1] >= y - reach
@@ -178,22 +191,33 @@ impl Shape {
         }
     }
 
+    /// Whether the shape fills its inside with mosaic or blur.
+    pub fn has_effect(&self) -> bool {
+        matches!(self.fill, Fill::Mosaic | Fill::Blur)
+            && matches!(self.tool, Tool::Rect | Tool::RoundRect | Tool::Ellipse)
+    }
+
     fn svg(&self, step: usize, out: &mut String) {
         let [x, y, w, h] = self.rect();
         let color = format!("#{:06x}", self.color);
         let width = self.width;
-        let filled = self.filled && matches!(self.tool, Tool::Rect | Tool::RoundRect | Tool::Ellipse);
-        let fill = if filled { format!("fill='{color}'") } else { "fill='none'".into() };
-        let stroke = format!(
-            "{fill} stroke='{color}' stroke-width='{width}' stroke-linejoin='round' stroke-linecap='round'"
-        );
+        let solid = self.fill == Fill::Solid && matches!(self.tool, Tool::Rect | Tool::RoundRect | Tool::Ellipse);
+        let fill = if solid { format!("fill='{color}'") } else { "fill='none'".into() };
+        let border = self.border || !self.has_effect();
+        let stroke = if border {
+            format!(
+                "{fill} stroke='{color}' stroke-width='{width}' stroke-linejoin='round' stroke-linecap='round'"
+            )
+        } else {
+            format!("{fill} stroke='none'")
+        };
         let rotated = self.rotation.abs() > 1e-5;
         if rotated {
             let [cx, cy] = self.center();
             let _ = write!(out, "<g transform='rotate({} {cx} {cy})'>", self.rotation.to_degrees());
         }
         let _ = match self.tool {
-            Tool::Move | Tool::Crop | Tool::Pixelate | Tool::Blur => Ok(()),
+            Tool::Move | Tool::Crop => Ok(()),
             Tool::Line => {
                 let ([ax, ay], [bx, by]) = (self.points[0], self.points[self.points.len() - 1]);
                 write!(out, "<line x1='{ax}' y1='{ay}' x2='{bx}' y2='{by}' {stroke}/>")
@@ -400,7 +424,7 @@ pub fn render_layer(
     let transform = tiny_skia::Transform::from_scale(scale, scale);
 
     if let Some(base) = base {
-        for shape in shapes.iter().filter(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur)) {
+        for shape in shapes.iter().filter(|shape| shape.has_effect()) {
             apply_effect(base, shape, &mut canvas, transform);
         }
     }
@@ -447,10 +471,24 @@ fn apply_effect(base: &RgbaImage, shape: &Shape, canvas: &mut tiny_skia::Pixmap,
         let dy = py as f32 + 0.5 - center[1];
         let lx = center[0] + dx * cos - dy * sin;
         let ly = center[1] + dx * sin + dy * cos;
-        (lx >= x && lx < x + w && ly >= y && ly < y + h).then_some([lx, ly])
+        let inside_shape = lx >= x && lx < x + w && ly >= y && ly < y + h && match shape.tool {
+            Tool::Ellipse => {
+                let ex = (lx - center[0]) / (w / 2.);
+                let ey = (ly - center[1]) / (h / 2.);
+                ex * ex + ey * ey <= 1.
+            }
+            Tool::RoundRect => {
+                let radius = (w.min(h) / 4.).min(24.);
+                let nx = lx.clamp(x + radius, x + w - radius);
+                let ny = ly.clamp(y + radius, y + h - radius);
+                (lx - nx).powi(2) + (ly - ny).powi(2) <= radius * radius
+            }
+            _ => true,
+        };
+        inside_shape.then_some([lx, ly])
     };
-    match shape.tool {
-        Tool::Pixelate => {
+    match shape.fill {
+        Fill::Mosaic => {
             let level = shape.level.clamp(1., 10.);
             let cell = (w.min(h) / 6.).clamp(8., 48.);
             let block = (cell * level / 5.).clamp(2., 160.);
@@ -493,7 +531,7 @@ fn apply_effect(base: &RgbaImage, shape: &Shape, canvas: &mut tiny_skia::Pixmap,
                 }
             }
         }
-        Tool::Blur => {
+        Fill::Blur => {
             let sigma = (shape.level.clamp(1., 10.) * 1.2).max(0.5);
             let pad = (sigma * 3.).ceil() as u32;
             let crop_left = left.saturating_sub(pad);
@@ -613,7 +651,8 @@ mod tests {
             text: "a<b & 'c'".into(),
             font: "it's".into(),
             font_size: 30.,
-            filled: false,
+            fill: Fill::Transparent,
+            border: true,
             rotation: 0.,
             level: 5.,
         }
@@ -633,12 +672,24 @@ mod tests {
     }
 
     #[test]
-    fn pixelate_hides_detail_only_inside() {
+    fn mosaic_hides_detail_only_inside() {
         let base = RgbaImage::from_fn(100, 100, |x, _| Rgba([(x % 2 * 255) as u8, 0, 0, 255]));
-        let result = flatten(&base, &[shape(Tool::Pixelate, &[[20., 20.], [80., 80.]])], None).unwrap();
+        let mut mosaic = shape(Tool::Rect, &[[20., 20.], [80., 80.]]);
+        mosaic.fill = Fill::Mosaic;
+        let result = flatten(&base, &[mosaic], None).unwrap();
         assert_eq!(result.get_pixel(40, 40), result.get_pixel(41, 40));
         assert_eq!(result.get_pixel(5, 5), base.get_pixel(5, 5));
         assert_eq!(result.get_pixel(90, 90), base.get_pixel(90, 90));
+    }
+
+    #[test]
+    fn ellipse_effect_stays_inside_the_ellipse() {
+        let base = RgbaImage::from_fn(100, 100, |x, _| Rgba([(x % 2 * 255) as u8, 0, 0, 255]));
+        let mut mosaic = shape(Tool::Ellipse, &[[10., 10.], [90., 90.]]);
+        mosaic.fill = Fill::Mosaic;
+        let result = flatten(&base, &[mosaic], None).unwrap();
+        assert_eq!(result.get_pixel(50, 50), result.get_pixel(51, 50));
+        assert_eq!(result.get_pixel(12, 12), base.get_pixel(12, 12));
     }
 
     #[test]
@@ -648,7 +699,7 @@ mod tests {
             let mut outlined = shape(tool, &[[20., 20.], [80., 80.]]);
             let result = flatten(&base, &[outlined.clone()], None).unwrap();
             assert_eq!(result.get_pixel(50, 50), &Rgba([255; 4]), "{tool:?} was filled");
-            outlined.filled = true;
+            outlined.fill = Fill::Solid;
             let result = flatten(&base, &[outlined], None).unwrap();
             assert_eq!(result.get_pixel(50, 50), &Rgba([0xff, 0, 0, 255]), "{tool:?} was not filled");
         }
@@ -659,7 +710,8 @@ mod tests {
         let edge = RgbaImage::from_fn(100, 100, |x, _| {
             if x < 50 { Rgba([0, 0, 0, 255]) } else { Rgba([255, 255, 255, 255]) }
         });
-        let mut blur = shape(Tool::Blur, &[[20., 20.], [80., 80.]]);
+        let mut blur = shape(Tool::Rect, &[[20., 20.], [80., 80.]]);
+        blur.fill = Fill::Blur;
         let result = flatten(&edge, &[blur.clone()], None).unwrap();
         assert_ne!(result.get_pixel(48, 40), edge.get_pixel(48, 40));
         assert_eq!(result.get_pixel(5, 5), edge.get_pixel(5, 5));
@@ -668,7 +720,8 @@ mod tests {
         let more = flatten(&edge, &[blur], None).unwrap();
         assert_ne!(result.get_pixel(48, 40), more.get_pixel(48, 40));
         let gradient = RgbaImage::from_fn(100, 100, |x, _| Rgba([(x * 2) as u8, 0, 0, 255]));
-        let mut mosaic = shape(Tool::Pixelate, &[[20., 20.], [80., 80.]]);
+        let mut mosaic = shape(Tool::Rect, &[[20., 20.], [80., 80.]]);
+        mosaic.fill = Fill::Mosaic;
         let fine = flatten(&gradient, &[mosaic.clone()], None).unwrap();
         mosaic.level = 10.;
         let coarse = flatten(&gradient, &[mosaic], None).unwrap();

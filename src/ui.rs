@@ -23,6 +23,11 @@ pub const RAISED: u32 = 0x4a4a4f;
 pub const ACCENT: u32 = 0x3584e4;
 pub const DANGER: u32 = 0xe01b24;
 pub const TEXT: u32 = 0xffffff;
+pub const COLORS: [u32; 9] = [
+    0xe01b24, 0xff7800, 0xf6d32d,
+    0x33d17a, 0x00c6a7, 0x3584e4,
+    0x9141ac, 0x000000, 0xffffff,
+];
 
 /// 16x16 line icons.
 const ICONS: &[(&str, &str)] = &[
@@ -57,6 +62,8 @@ const ICONS: &[(&str, &str)] = &[
     ("rect", "<path d='M2 3.5h12v9H2z'/>"),
     ("round-rect", "<rect x='2' y='3.5' width='12' height='9' rx='3.5'/>"),
     ("ellipse", "<ellipse cx='8' cy='8' rx='6.5' ry='4.5'/>"),
+    ("border", "<rect x='2' y='2' width='12' height='12' stroke-width='2.5'/><path d='M5 5h6v6H5z' stroke-width='1' stroke-opacity='.5'/>"),
+    ("no-border", "<rect x='2' y='2' width='12' height='12' stroke-width='2.5' stroke-opacity='.3'/><path d='M3 13L13 3' stroke-width='2.5'/>"),
     ("rect-solid", "<rect x='2' y='3.5' width='12' height='9' fill='#fff'/>"),
     ("round-rect-solid", "<rect x='2' y='3.5' width='12' height='9' rx='3.5' fill='#fff'/>"),
     ("ellipse-solid", "<ellipse cx='8' cy='8' rx='6.5' ry='4.5' fill='#fff'/>"),
@@ -119,6 +126,69 @@ pub fn icon_button(name: &'static str, tip: &'static str, active: bool) -> State
         .child(icon(name))
         .aria_label(tip)
         .tooltip(move |_, cx| tip_view(tip, cx))
+}
+
+/// A single colour swatch that opens a small palette above it.
+pub fn color_picker<T: 'static>(
+    id: &'static str,
+    color: u32,
+    open: bool,
+    cx: &mut Context<T>,
+    on_toggle: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_pick: impl Fn(&mut T, u32, &mut Window, &mut Context<T>) + Clone + 'static,
+) -> Div {
+    let mut picker = div().relative().child(
+        clickable((id, 998u32))
+            .size(px(32.))
+            .bg(rgb(RAISED))
+            .hover(|style| style.opacity(0.85))
+            .rounded_lg()
+            .child(
+                div()
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .border_1()
+                    .border_color(rgb(TEXT)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx))),
+    );
+    if open {
+        let rows = COLORS.chunks(3).map(|row| {
+            let swatches = row.iter().map(|&choice| {
+                let pick = on_pick.clone();
+                div()
+                    .id((id, choice))
+                    .size(px(22.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(rgb(choice))
+                    .border_2()
+                    .border_color(if color == choice { rgb(TEXT) } else { rgb(RAISED) })
+                    .on_click(cx.listener(move |this, _, window, cx| pick(this, choice, window, cx)))
+            });
+            div().flex().gap_2().children(swatches)
+        });
+        picker = picker.child(deferred(
+            div()
+                .id((id, 999u32))
+                .absolute()
+                .bottom(px(38.))
+                .left_0()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .occlude()
+                .rounded_lg()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(RAISED))
+                .shadow_lg()
+                .children(rows),
+        ));
+    }
+    picker
 }
 
 pub fn tip_view(tip: impl Into<SharedString>, cx: &mut App) -> AnyView {
