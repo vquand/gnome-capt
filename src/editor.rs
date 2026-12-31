@@ -118,8 +118,11 @@ struct HandDrag {
 
 struct Editor {
     focus: FocusHandle,
-    image: RgbaImage,
+    size: (u32, u32),
+    /// The base picture holds the only copy of its pixels; turn them back to RGBA when needed.
     picture: Arc<RenderImage>,
+    /// Base pixels kept only while a mosaic or blur shape needs them.
+    base_copy: Option<RgbaImage>,
     /// Annotations as last painted, with the scale they were drawn for.
     layer: Option<(Arc<RenderImage>, f32)>,
     drawing: Drawing,
@@ -363,10 +366,12 @@ impl Editor {
             .find(|name| fonts.iter().any(|font| font == name))
             .unwrap_or("sans-serif");
         let config = Config::load();
+        let size = (image.width(), image.height());
         Self {
             focus: cx.focus_handle(),
-            picture: to_gpui(image.clone()),
-            image,
+            size,
+            picture: to_gpui(image),
+            base_copy: None,
             layer: None,
             drawing: Drawing::default(),
             undo: Vec::new(),
@@ -457,8 +462,20 @@ impl Editor {
         self.changed(cx);
     }
 
+    fn base_image(&self) -> RgbaImage {
+        let (width, height) = self.size;
+        let pixels = self.picture.as_bytes(0).map(<[u8]>::to_vec).unwrap_or_default();
+        let mut image = RgbaImage::from_raw(width, height, pixels)
+            .unwrap_or_else(|| RgbaImage::new(width, height));
+        image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
+        image
+    }
+
     fn flatten(&self) -> Result<RgbaImage> {
-        draw::flatten(&self.image, &self.drawing.shapes, self.drawing.crop)
+        match &self.base_copy {
+            Some(base) => draw::flatten(base, &self.drawing.shapes, self.drawing.crop),
+            None => draw::flatten(&self.base_image(), &self.drawing.shapes, self.drawing.crop),
+        }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -624,8 +641,8 @@ impl Editor {
     fn to_image(&self, position: Point<Pixels>) -> [f32; 2] {
         let at = self.to_image_raw(position);
         [
-            at[0].clamp(0., self.image.width() as f32),
-            at[1].clamp(0., self.image.height() as f32),
+            at[0].clamp(0., self.size.0 as f32),
+            at[1].clamp(0., self.size.1 as f32),
         ]
     }
 
@@ -929,7 +946,7 @@ impl Editor {
 
     /// Fit the image into `area`, and redraw the annotations if needed.
     fn layout(&mut self, area: Bounds<Pixels>, window: &mut Window) {
-        let (width, height) = (self.image.width() as f32, self.image.height() as f32);
+        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
         let scale = (f32::from(area.size.width) / width)
             .min(f32::from(area.size.height) / height)
             .clamp(0.01, 1. / window.scale_factor());
@@ -948,7 +965,22 @@ impl Editor {
             }
             shape
         }));
-        match draw::render(&self.image, &shapes, pixel_scale) {
+        if shapes.is_empty() {
+            self.base_copy = None;
+            if let Some((old, _)) = self.layer.take() {
+                let _ = window.drop_image(old);
+            }
+            return;
+        }
+        let needs_base = shapes.iter().any(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur));
+        if needs_base {
+            if self.base_copy.is_none() {
+                self.base_copy = Some(self.base_image());
+            }
+        } else {
+            self.base_copy = None;
+        }
+        match draw::render_layer(self.size.0, self.size.1, self.base_copy.as_ref(), &shapes, pixel_scale) {
             Ok(layer) => {
                 let (width, height) = (layer.width(), layer.height());
                 let pixels = layer.take_demultiplied();

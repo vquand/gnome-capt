@@ -368,18 +368,30 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
 
 /// The annotations alone, on a transparent canvas, `scale` times the image size.
 pub fn render(base: &RgbaImage, shapes: &[Shape], scale: f32) -> Result<tiny_skia::Pixmap> {
+    render_layer(base.width(), base.height(), Some(base), shapes, scale)
+}
+
+/// Draw the annotations on a transparent layer. The base image is only needed for mosaic and blur.
+pub fn render_layer(
+    width: u32,
+    height: u32,
+    base: Option<&RgbaImage>,
+    shapes: &[Shape],
+    scale: f32,
+) -> Result<tiny_skia::Pixmap> {
     let size = |length: u32| ((length as f32 * scale).round() as u32).max(1);
-    let mut canvas = tiny_skia::Pixmap::new(size(base.width()), size(base.height()))
+    let mut canvas = tiny_skia::Pixmap::new(size(width), size(height))
         .context("image is too large")?;
     let transform = tiny_skia::Transform::from_scale(scale, scale);
 
-    for shape in shapes.iter().filter(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur)) {
-        apply_effect(base, shape, &mut canvas, transform);
+    if let Some(base) = base {
+        for shape in shapes.iter().filter(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur)) {
+            apply_effect(base, shape, &mut canvas, transform);
+        }
     }
 
     let mut svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'>",
-        base.width(), base.height()
+        "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'>"
     );
     let mut step = 0;
     for shape in shapes {
