@@ -17,7 +17,12 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
+      - name: Use the repository hash algorithm
+        run: git config --global init.defaultObjectFormat sha256
+
       - uses: actions/checkout@v5
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
 
