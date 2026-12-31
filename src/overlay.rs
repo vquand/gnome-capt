@@ -69,6 +69,16 @@ enum Mode {
     Audio,
 }
 
+impl Mode {
+    fn next(self) -> Self {
+        match self {
+            Self::Image => Self::Video,
+            Self::Video => Self::Audio,
+            Self::Audio => Self::Image,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
     /// The monitor with this rectangle, which need not be the one showing the overlay.
@@ -538,7 +548,7 @@ impl Overlay {
             "c" => self.pick = Pick::Screen(self.desktop.monitor),
             "w" if self.mode == Mode::Image && !self.desktop.windows.is_empty() => self.pick = Pick::Window,
             "p" => self.show_pointer = !self.show_pointer,
-            "v" => self.set_mode(if self.mode == Mode::Video { Mode::Image } else { Mode::Video }, cx),
+            "v" => self.set_mode(self.mode.next(), cx),
             _ => return,
         }
         cx.notify();
@@ -1201,8 +1211,15 @@ impl Render for Overlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Desktop, Drag, dragged, edges_at, resize_cursor};
+    use super::{Desktop, Drag, Mode, dragged, edges_at, resize_cursor};
     use gpui::{Bounds, CursorStyle, Pixels, point, px, size};
+
+    #[test]
+    fn v_cycles_through_all_three_modes() {
+        assert!(Mode::Image.next() == Mode::Video);
+        assert!(Mode::Video.next() == Mode::Audio);
+        assert!(Mode::Audio.next() == Mode::Image);
+    }
 
     #[test]
     fn desktop_messages_keep_old_extensions_working() {

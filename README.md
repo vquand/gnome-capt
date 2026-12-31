@@ -65,7 +65,7 @@ To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
 | Enter | Capture or record |
 | Ctrl+C | Copy the screenshot to the clipboard, without saving a file (also in the editor, which then closes) |
 | S / C / W | Area / this screen / window |
-| V | Switch between screenshot and recording |
+| V | Switch between screenshot, video recording and audio recording |
 | P | Show the pointer |
 | Esc | Cancel |
 | Ctrl+Z, Ctrl+Shift+Z, Ctrl+S | Undo, redo, save (editor) |
