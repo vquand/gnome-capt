@@ -313,9 +313,11 @@ fn escape(text: &str) -> String {
         .collect()
 }
 
+type WidthKey = (String, String, u32);
+
 /// Width of the widest line, in image pixels, measured with the same fonts as `render`.
 fn text_width(text: &str, font: &str, font_size: f32) -> f32 {
-    static WIDTHS: OnceLock<Mutex<HashMap<(String, String, u32), f32>>> = OnceLock::new();
+    static WIDTHS: OnceLock<Mutex<HashMap<WidthKey, f32>>> = OnceLock::new();
     let key = (text.to_string(), font.to_string(), font_size.to_bits());
     let cache = WIDTHS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(width) = cache.lock().ok().and_then(|cache| cache.get(&key).copied()) {
@@ -331,7 +333,7 @@ fn text_width(text: &str, font: &str, font_size: f32) -> f32 {
         );
     }
     let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>{body}</svg>");
-    let measured = usvg::Tree::from_str(&svg, &usvg::Options { fontdb: fonts(), ..Default::default() })
+    let measured = usvg::Tree::from_str(&svg, &svg_options())
         .ok()
         .map(|tree| {
             let bounds = tree.root().abs_bounding_box();
@@ -356,30 +358,55 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
             fonts.load_system_fonts();
             // fontdb maps "sans-serif" to Arial, which most Linux systems lack.
             let sans = ["Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans"].into_iter().find(|name| {
-                fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == name))
+                fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == *name))
             });
             if let Some(name) = sans {
                 fonts.set_sans_serif_family(name);
+            }
+            // Text with an unknown font falls back to Serif, so it must resolve too.
+            let serif = ["DejaVu Serif", "Noto Serif", "Liberation Serif"].into_iter().find(|name| {
+                fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == *name))
+            }).or(sans);
+            if let Some(name) = serif {
+                fonts.set_serif_family(name);
             }
             Arc::new(fonts)
         })
         .clone()
 }
 
+fn svg_options() -> usvg::Options<'static> {
+    let fontdb = fonts();
+    let font_family = fontdb.family_name(&usvg::fontdb::Family::SansSerif).to_string();
+    usvg::Options { fontdb, font_family, ..Default::default() }
+}
+
 /// The annotations alone, on a transparent canvas, `scale` times the image size.
 pub fn render(base: &RgbaImage, shapes: &[Shape], scale: f32) -> Result<tiny_skia::Pixmap> {
+    render_layer(base.width(), base.height(), Some(base), shapes, scale)
+}
+
+/// Draw the annotations on a transparent layer. The base image is only needed for mosaic and blur.
+pub fn render_layer(
+    width: u32,
+    height: u32,
+    base: Option<&RgbaImage>,
+    shapes: &[Shape],
+    scale: f32,
+) -> Result<tiny_skia::Pixmap> {
     let size = |length: u32| ((length as f32 * scale).round() as u32).max(1);
-    let mut canvas = tiny_skia::Pixmap::new(size(base.width()), size(base.height()))
+    let mut canvas = tiny_skia::Pixmap::new(size(width), size(height))
         .context("image is too large")?;
     let transform = tiny_skia::Transform::from_scale(scale, scale);
 
-    for shape in shapes.iter().filter(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur)) {
-        apply_effect(base, shape, &mut canvas, transform);
+    if let Some(base) = base {
+        for shape in shapes.iter().filter(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur)) {
+            apply_effect(base, shape, &mut canvas, transform);
+        }
     }
 
     let mut svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'>",
-        base.width(), base.height()
+        "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'>"
     );
     let mut step = 0;
     for shape in shapes {
@@ -387,8 +414,7 @@ pub fn render(base: &RgbaImage, shapes: &[Shape], scale: f32) -> Result<tiny_ski
         shape.svg(step, &mut svg);
     }
     svg.push_str("</svg>");
-    let options = usvg::Options { fontdb: fonts(), ..Default::default() };
-    let tree = usvg::Tree::from_str(&svg, &options).context("cannot draw annotations")?;
+    let tree = usvg::Tree::from_str(&svg, &svg_options()).context("cannot draw annotations")?;
     resvg::render(&tree, transform, &mut canvas.as_mut());
     Ok(canvas)
 }

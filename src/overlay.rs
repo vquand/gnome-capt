@@ -11,7 +11,7 @@ use image::RgbaImage;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Deserialize)]
 struct Pointer {
@@ -50,6 +50,9 @@ pub struct Desktop {
     /// The other monitors, with a picture of each in `dir`.
     #[serde(default)]
     others: Vec<Other>,
+    /// The extension can send the other monitors' pictures when asked.
+    #[serde(default)]
+    lazy_screens: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -100,7 +103,7 @@ struct Drag {
 impl Desktop {
     /// What is known without the extension: no windows and no pointer.
     pub fn plain(dir: PathBuf, monitor: [i32; 4], scale: f32) -> Self {
-        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, others: Vec::new() }
+        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, others: Vec::new(), lazy_screens: false }
     }
 }
 
@@ -121,7 +124,7 @@ struct Overlay {
     focus: FocusHandle,
     desktop: Desktop,
     /// Pictures of the monitors this window is not on.
-    others: Vec<(Desktop, RgbaImage, Arc<RenderImage>)>,
+    others: Vec<OtherScreen>,
     image: RgbaImage,
     picture: Arc<RenderImage>,
     pointer: Option<(RgbaImage, Arc<RenderImage>)>,
@@ -155,9 +158,50 @@ fn open_image(path: &Path) -> Result<RgbaImage> {
     Ok(image::open(path).with_context(|| format!("cannot open {}", path.display()))?.to_rgba8())
 }
 
+struct OtherScreen {
+    desktop: Desktop,
+    file: String,
+    picture: Option<(RgbaImage, Arc<RenderImage>)>,
+    loading: bool,
+    error: Option<String>,
+}
+
+struct ScreenItem {
+    monitor: [i32; 4],
+    picture: Option<Arc<RenderImage>>,
+    status: Option<String>,
+}
+
 struct Loaded {
-    screens: Vec<(Desktop, RgbaImage)>,
+    desktop: Desktop,
+    image: RgbaImage,
     pointer: Option<RgbaImage>,
+    others: Vec<OtherScreen>,
+}
+
+fn screen_picture(image: RgbaImage) -> (RgbaImage, Arc<RenderImage>) {
+    let picture = to_gpui(image.clone());
+    (image, picture)
+}
+
+/// One request and answer at a time, so background screen loads cannot steal a window answer.
+static PIPE: Mutex<()> = Mutex::new(());
+
+fn request_screen(file: String) -> Result<(RgbaImage, Arc<RenderImage>)> {
+    let guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
+    emit(json!({"event": "screen", "file": file}));
+    #[derive(Deserialize)]
+    struct Answer {
+        file: Option<PathBuf>,
+        error: Option<String>,
+    }
+    let answer: Answer = serde_json::from_str(&read_line()?).context("cannot capture this screen")?;
+    if let Some(error) = answer.error {
+        anyhow::bail!("{error}");
+    }
+    let file = answer.file.context("the extension did not send this screen")?;
+    drop(guard);
+    Ok(screen_picture(open_image(&file)?))
 }
 
 fn load() -> Result<Loaded> {
@@ -172,16 +216,26 @@ fn load() -> Result<Loaded> {
         }
         None => None,
     };
-    let others: Vec<_> = desktop
+    let others = desktop
         .others
         .iter()
         .map(|other| {
-            let image = open_image(&desktop.dir.join(&other.file))?;
             let plain = Desktop::plain(desktop.dir.clone(), other.monitor, desktop.scale);
-            Ok((Desktop { monitor_scale: other.monitor_scale, ..plain }, image))
+            let picture = if desktop.lazy_screens {
+                None
+            } else {
+                Some(screen_picture(open_image(&desktop.dir.join(&other.file))?))
+            };
+            Ok(OtherScreen {
+                desktop: Desktop { monitor_scale: other.monitor_scale, ..plain },
+                file: other.file.clone(),
+                picture,
+                loading: false,
+                error: None,
+            })
         })
         .collect::<Result<_>>()?;
-    Ok(Loaded { screens: std::iter::once((desktop, image)).chain(others).collect(), pointer })
+    Ok(Loaded { desktop, image, pointer, others })
 }
 
 pub fn run() -> Result<()> {
@@ -191,7 +245,20 @@ pub fn run() -> Result<()> {
 
 /// Without the extension: one picture for each monitor.
 pub fn run_with(screens: impl FnOnce() -> Result<Vec<(Desktop, RgbaImage)>> + Send + 'static) -> Result<()> {
-    open(std::thread::spawn(|| Ok(Loaded { screens: screens()?, pointer: None })))
+    open(std::thread::spawn(|| {
+        let mut screens = screens()?.into_iter();
+        let (desktop, image) = screens.next().context("no screens")?;
+        let others = screens
+            .map(|(desktop, image)| OtherScreen {
+                desktop,
+                file: String::new(),
+                picture: Some(screen_picture(image)),
+                loading: false,
+                error: None,
+            })
+            .collect();
+        Ok(Loaded { desktop, image, pointer: None, others })
+    }))
 }
 
 fn open(loading: std::thread::JoinHandle<Result<Loaded>>) -> Result<()> {
@@ -201,14 +268,14 @@ fn open(loading: std::thread::JoinHandle<Result<Loaded>>) -> Result<()> {
                 .background_executor()
                 .spawn(async move { loading.join().unwrap_or_else(|_| Err(anyhow::anyhow!("loading crashed"))) })
                 .await;
-            let Loaded { screens, pointer } = match loaded {
+            let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     emit_failed(&error);
                     std::process::exit(1)
                 }
             };
-            let [_, _, width, height] = screens[0].0.monitor;
+            let [_, _, width, height] = loaded.desktop.monitor;
             let bounds = Bounds::new(Point::default(), size(px(width as f32), px(height as f32)));
             cx.update(|cx| {
                 let options = WindowOptions {
@@ -216,7 +283,7 @@ fn open(loading: std::thread::JoinHandle<Result<Loaded>>) -> Result<()> {
                     ..window_options("Screen Capture", bounds.size, cx)
                 };
                 let opened = cx.open_window(options, move |window, cx| {
-                    let overlay = cx.new(|cx| Overlay::new(screens, pointer, cx));
+                    let overlay = cx.new(|cx| Overlay::new(loaded, cx));
                     window.focus(&overlay.read(cx).focus.clone(), cx);
                     overlay
                 });
@@ -229,17 +296,20 @@ fn open(loading: std::thread::JoinHandle<Result<Loaded>>) -> Result<()> {
 }
 
 impl Overlay {
-    fn new(screens: Vec<(Desktop, RgbaImage)>, pointer: Option<RgbaImage>, cx: &mut Context<Self>) -> Self {
-        let mut others: Vec<_> = screens
-            .into_iter()
-            .map(|(desktop, image)| {
-                let picture = to_gpui(image.clone());
-                (desktop, image, picture)
-            })
-            .collect();
-        let (desktop, image, picture) = others.remove(0);
+    fn new(loaded: Loaded, cx: &mut Context<Self>) -> Self {
+        let Loaded { desktop, image, pointer, mut others } = loaded;
+        let picture = to_gpui(image.clone());
         let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
-        Self {
+        let pending: Vec<_> = others
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.picture.is_none())
+            .map(|(index, other)| (index, other.file.clone()))
+            .collect();
+        for (index, _) in &pending {
+            others[*index].loading = true;
+        }
+        let overlay = Self {
             focus: cx.focus_handle(),
             picture,
             image,
@@ -264,6 +334,46 @@ impl Overlay {
             place: Config::load().panel,
             desktop,
             others,
+        };
+        if !pending.is_empty() {
+            cx.spawn(async move |this, cx| {
+                for (index, file) in pending {
+                    let result = cx.background_executor().spawn(async move { request_screen(file) }).await;
+                    let updated = this
+                        .update(cx, |overlay, cx| {
+                            let other = &mut overlay.others[index];
+                            other.loading = false;
+                            match result {
+                                Ok(picture) => {
+                                    other.picture = Some(picture);
+                                    other.error = None;
+                                }
+                                Err(error) => other.error = Some(format!("{error:#}")),
+                            }
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !updated {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        overlay
+    }
+
+    fn other_index(&self) -> Option<usize> {
+        if self.mode == Mode::Audio {
+            return None;
+        }
+        match self.pick {
+            Pick::Area => None,
+            Pick::Screen(rect) => self.others.iter().position(|other| other.desktop.monitor == rect),
+            Pick::Window => {
+                let center = self.desktop.windows.get(self.window?)?.center(&self.desktop);
+                self.others.iter().position(|other| holds(other.desktop.monitor, center))
+            }
         }
     }
 
@@ -284,35 +394,47 @@ impl Overlay {
         if is_here(&self.desktop) {
             return;
         }
-        if let Some(other) = self.others.iter_mut().find(|(desktop, ..)| is_here(desktop)) {
-            std::mem::swap(&mut self.desktop, &mut other.0);
-            std::mem::swap(&mut self.image, &mut other.1);
-            std::mem::swap(&mut self.picture, &mut other.2);
+        if let Some(other) = self.others.iter_mut().find(|other| is_here(&other.desktop)) {
+            std::mem::swap(&mut self.desktop, &mut other.desktop);
+            if let Some((mut image, mut picture)) = other.picture.take() {
+                std::mem::swap(&mut self.image, &mut image);
+                std::mem::swap(&mut self.picture, &mut picture);
+                other.picture = Some((image, picture));
+            }
             self.area = self.default_area();
         }
     }
 
     /// The monitor of the chosen screen or window, if it is not the one showing the overlay.
-    fn other_screen(&self) -> Option<&(Desktop, RgbaImage, Arc<RenderImage>)> {
-        if self.mode == Mode::Audio {
-            return None;
-        }
-        match self.pick {
-            Pick::Area => None,
-            Pick::Screen(rect) => self.others.iter().find(|(desktop, ..)| desktop.monitor == rect),
-            Pick::Window => {
-                let center = self.desktop.windows[self.window?].center(&self.desktop);
-                self.others.iter().find(|(desktop, ..)| holds(desktop.monitor, center))
-            }
-        }
+    fn other_screen(&self) -> Option<(&Desktop, &RgbaImage, &Arc<RenderImage>)> {
+        let other = &self.others[self.other_index()?];
+        let (image, picture) = other.picture.as_ref()?;
+        Some((&other.desktop, image, picture))
     }
 
-    /// All monitors from left to right.
-    fn screens(&self) -> Vec<([i32; 4], Arc<RenderImage>)> {
-        let mut screens: Vec<_> =
-            self.others.iter().map(|(desktop, _, picture)| (desktop.monitor, picture.clone())).collect();
-        screens.push((self.desktop.monitor, self.picture.clone()));
-        screens.sort_by_key(|(monitor, _)| *monitor);
+    /// All monitors from left to right, including ones whose picture is still loading.
+    fn screens(&self) -> Vec<ScreenItem> {
+        let mut screens: Vec<_> = self
+            .others
+            .iter()
+            .map(|other| {
+                let status = other
+                    .error
+                    .clone()
+                    .or_else(|| other.loading.then(|| "Loading…".to_string()));
+                ScreenItem {
+                    monitor: other.desktop.monitor,
+                    picture: other.picture.as_ref().map(|(_, picture)| picture.clone()),
+                    status,
+                }
+            })
+            .collect();
+        screens.push(ScreenItem {
+            monitor: self.desktop.monitor,
+            picture: Some(self.picture.clone()),
+            status: None,
+        });
+        screens.sort_by_key(|screen| screen.monitor);
         screens
     }
 
@@ -422,7 +544,14 @@ impl Overlay {
         cx.notify();
     }
 
-    fn take_picture(&self) -> Result<RgbaImage> {
+    fn take_picture(&mut self) -> Result<RgbaImage> {
+        if let Some(index) = self.other_index() {
+            let other = &self.others[index];
+            if let Some(error) = &other.error {
+                anyhow::bail!("cannot capture this screen: {error}");
+            }
+            anyhow::ensure!(other.picture.is_some(), "this screen is still loading");
+        }
         let scale = self.desktop.scale;
         let pointer = self.pointer.as_ref().zip(self.desktop.pointer.as_ref()).filter(|_| self.show_pointer);
         let with_pointer = |mut image: RgbaImage, origin: [f32; 2]| {
@@ -436,13 +565,17 @@ impl Overlay {
         if self.pick == Pick::Window {
             let target = &self.desktop.windows[self.window.context("no window selected")?];
             // The extension froze every window, including the covered parts.
-            emit(json!({"event": "window", "id": target.id}));
+            let line = {
+                let _guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
+                emit(json!({"event": "window", "id": target.id}));
+                read_line()?
+            };
             #[derive(Deserialize)]
             struct Answer {
                 file: PathBuf,
                 origin: [f32; 2],
             }
-            let answer: Answer = serde_json::from_str(&read_line()?).context("cannot capture this window")?;
+            let answer: Answer = serde_json::from_str(&line).context("cannot capture this window")?;
             return Ok(with_pointer(open_image(&answer.file)?, answer.origin));
         }
         if let Some((_, image, _)) = self.other_screen() {
@@ -454,6 +587,9 @@ impl Overlay {
     }
 
     fn capture(&mut self, annotate: bool, window: &mut Window, _: &mut Context<Self>) {
+        if self.other_index().is_some_and(|index| self.others[index].picture.is_none()) {
+            return;
+        }
         let result = self.take_picture().and_then(|picture| {
             if annotate {
                 let file = self.desktop.dir.join("annotate.png");
@@ -479,16 +615,24 @@ impl Overlay {
 
     /// GPUI cannot put images on the Wayland clipboard, so the extension does it.
     fn copy(&mut self, window: &mut Window) {
+        if self.other_index().is_some_and(|index| self.others[index].picture.is_none()) {
+            return;
+        }
+        let dir = self.desktop.dir.clone();
+        let can_copy = self.desktop.can_copy;
         let send = |picture: &RgbaImage| {
             anyhow::ensure!(
-                self.desktop.can_copy,
+                can_copy,
                 "Copying needs the GNOME extension. If it is installed, log out and in to update it."
             );
-            let file = self.desktop.dir.join("copy.png");
+            let file = dir.join("copy.png");
             draw::save(picture, &file)?;
-            emit(json!({"event": "copy", "file": file}));
-            // The extension deletes the folder when this process ends, so wait until it has read the file.
-            read_line().context("cannot copy to the clipboard")?;
+            {
+                let _guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
+                emit(json!({"event": "copy", "file": file}));
+                // The extension deletes the folder when this process ends, so wait until it has read the file.
+                read_line().context("cannot copy to the clipboard")?;
+            }
             Ok(())
         };
         let result = self
@@ -500,10 +644,11 @@ impl Overlay {
         window.remove_window();
     }
 
-    fn record(&self) {
+    fn record(&mut self) {
         // An area on this monitor, or all of another one.
-        let source = match self.other_screen() {
-            Some((desktop, ..)) => {
+        let source = match self.other_index() {
+            Some(index) => {
+                let desktop = &self.others[index].desktop;
                 let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
                 Some((desktop, Bounds::new(Point::default(), size(width, height))))
             }
@@ -552,26 +697,7 @@ impl Overlay {
     }
 
     fn screen_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let screens = self.screens();
-        let single = screens.len() == 1;
-        let rows: Vec<_> = screens
-            .into_iter()
-            .enumerate()
-            .map(|(i, (monitor, picture))| {
-                button(("screen", i), self.pick == Pick::Screen(monitor))
-                    .flex_col()
-                    .gap_1()
-                    .h(px(130.))
-                    .w(px(176.))
-                    .child(img(picture).w(px(160.)).h(px(90.)).object_fit(ObjectFit::Contain))
-                    .child(format!("Screen {}", i + 1))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick = Pick::Screen(monitor);
-                        this.menu = None;
-                        cx.notify();
-                    }))
-            })
-            .collect();
+        let single = self.others.is_empty();
         div()
             .relative()
             .child(icon_button("screen", "Screen", matches!(self.pick, Pick::Screen(_))).on_click(cx.listener(
@@ -586,6 +712,42 @@ impl Overlay {
                 },
             )))
             .when(self.menu == Some(Menu::Screen), |anchor| {
+                let rows: Vec<_> = self
+                    .screens()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let monitor = item.monitor;
+                        let preview = match item.picture {
+                            Some(picture) => img(picture)
+                                .w(px(160.))
+                                .h(px(90.))
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element(),
+                            None => div()
+                                .w(px(160.))
+                                .h(px(90.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .child(item.status.unwrap_or_else(|| "Loading…".into()))
+                                .into_any_element(),
+                        };
+                        button(("screen", i), self.pick == Pick::Screen(monitor))
+                            .flex_col()
+                            .gap_1()
+                            .h(px(130.))
+                            .w(px(176.))
+                            .child(preview)
+                            .child(format!("Screen {}", i + 1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick = Pick::Screen(monitor);
+                                this.menu = None;
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
                 anchor.child(self.popup(
                     div()
                         .id("screen-menu")
@@ -844,25 +1006,29 @@ impl Overlay {
     }
 
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
-        if let Some((desktop, _, picture)) = self.other_screen() {
+        if let Some(index) = self.other_index() {
+            let other = &self.others[index];
             // A preview, so that it is clear which monitor this is.
             window.paint_quad(fill(bounds, rgb(0x1d1d20)));
-            let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
-            let fit = (bounds.size.width / width).min(bounds.size.height / height) * 0.8;
-            let place = Bounds::centered_at(bounds.center(), size(width * fit, height * fit));
-            let _ = window.paint_image(place, place, Corners::default(), picture.clone(), 0, false);
-            let mut marked = place;
-            if let (Pick::Window, Some(i)) = (self.pick, self.window) {
-                let [x, y, w, h] = self.desktop.windows[i].rect;
-                let left = x + (self.desktop.monitor[0] - desktop.monitor[0]) as f32;
-                let top = y + (self.desktop.monitor[1] - desktop.monitor[1]) as f32;
-                marked = Bounds::new(
-                    place.origin + point(px(left * fit), px(top * fit)),
-                    size(px(w * fit), px(h * fit)),
-                );
-                paint_around(place, marked, window);
+            if let Some((_, picture)) = &other.picture {
+                let desktop = &other.desktop;
+                let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
+                let fit = (bounds.size.width / width).min(bounds.size.height / height) * 0.8;
+                let place = Bounds::centered_at(bounds.center(), size(width * fit, height * fit));
+                let _ = window.paint_image(place, place, Corners::default(), picture.clone(), 0, false);
+                let mut marked = place;
+                if let (Pick::Window, Some(i)) = (self.pick, self.window) {
+                    let [x, y, w, h] = self.desktop.windows[i].rect;
+                    let left = x + (self.desktop.monitor[0] - desktop.monitor[0]) as f32;
+                    let top = y + (self.desktop.monitor[1] - desktop.monitor[1]) as f32;
+                    marked = Bounds::new(
+                        place.origin + point(px(left * fit), px(top * fit)),
+                        size(px(w * fit), px(h * fit)),
+                    );
+                    paint_around(place, marked, window);
+                }
+                window.paint_quad(outline(marked, rgb(ACCENT), BorderStyle::Solid));
             }
-            window.paint_quad(outline(marked, rgb(ACCENT), BorderStyle::Solid));
             return;
         }
         let _ = window.paint_image(bounds, bounds, Corners::default(), self.picture.clone(), 0, false);
@@ -973,6 +1139,16 @@ fn dragged(drag: Drag, to: Point<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixe
 impl Render for Overlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_monitor(window, cx);
+        let message = self.other_index().and_then(|index| {
+            let other = &self.others[index];
+            if other.picture.is_some() {
+                return None;
+            }
+            Some(match &other.error {
+                Some(error) => format!("Could not load this screen: {error}"),
+                None => "Loading screen…".into(),
+            })
+        });
         let entity = cx.entity();
         div()
             .id("overlay")
@@ -994,6 +1170,17 @@ impl Render for Overlay {
                     .absolute()
                     .size_full(),
             )
+            .when_some(message, |root, message| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().px_4().py_2().rounded_lg().bg(rgb(PANEL)).child(message)),
+                )
+            })
             // While dragging, the panel would only be in the way.
             .when(self.drag.is_none(), |root| {
                 let place = div().absolute().inset_0().p(px(48.)).flex();
@@ -1014,8 +1201,27 @@ impl Render for Overlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drag, dragged, edges_at, resize_cursor};
+    use super::{Desktop, Drag, dragged, edges_at, resize_cursor};
     use gpui::{Bounds, CursorStyle, Pixels, point, px, size};
+
+    #[test]
+    fn desktop_messages_keep_old_extensions_working() {
+        let old: Desktop = serde_json::from_str(
+            r#"{"dir":"capture","monitor":[0,0,100,100],"scale":1,"pointer":null,
+                "windows":[],"video":false,"recording":false,"can_copy":true}"#,
+        )
+        .unwrap();
+        assert!(!old.lazy_screens);
+
+        let new: Desktop = serde_json::from_str(
+            r#"{"dir":"capture","monitor":[0,0,100,100],"scale":1,"pointer":null,
+                "windows":[],"video":false,"recording":false,"can_copy":true,"lazy_screens":true,
+                "others":[{"monitor":[100,0,100,100],"monitor_scale":1,"file":"screen-1.png"}]}"#,
+        )
+        .unwrap();
+        assert!(new.lazy_screens);
+        assert_eq!(new.others.len(), 1);
+    }
 
     fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

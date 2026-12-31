@@ -31,7 +31,8 @@ The shell keeps the old extension code until the next login, but uses a new prog
 
 - The extension starts one process per capture (`gnome-capt capture`) with `GNOME_CAPT_EXTENSION=1`. Without that variable the program works on its own.
 - Both sides send one JSON object per line over the program's stdin and stdout. Print nothing else to stdout; use stderr for logs.
-- The extension first sends the desktop (`Desktop` in `overlay.rs`). The program sends `event` messages: `window`, `copy`, `annotating`, `recording`, `saved`, `failed`. Only `window` and `copy` get an answer.
+- The extension first sends the desktop (`Desktop` in `overlay.rs`). The program sends `event` messages: `window`, `screen`, `copy`, `annotating`, `recording`, `saved`, `failed`. Only `window`, `screen` and `copy` get an answer. The extension announces `lazy_screens` before the program asks for another monitor's picture with `screen`.
+- The extension shows the frozen stage dimmed as soon as it is captured, then lets the overlay window replace that preview.
 - End of file on stdin means: stop recording.
 - To go from picker to editor, recorder or settings, the process replaces itself (`become_command`). It keeps its pid and pipes, and the overlay is gone at once. When the extension cannot copy, the picker starts the editor with `--no-copy` so it never sends a `copy` message the extension would not answer.
 - Temporary files are in a private folder under `$XDG_RUNTIME_DIR/gnome-capt`. The extension deletes it when the process ends.

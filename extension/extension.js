@@ -75,6 +75,9 @@ class Run {
     constructor(owner, args) {
         this._owner = owner;
         this._windows = new Map();
+        this._screens = new Map();
+        this._preview = null;
+        this._finished = false;
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE,
         });
@@ -86,7 +89,9 @@ class Run {
         this._stdout = new Gio.DataInputStream({base_stream: this._process.get_stdout_pipe()});
         this._readLine();
         this._process.wait_async(null, () => {
+            this._finished = true;
             // First, so that no error below can block the Print key.
+            this.clearPreview();
             this._owner.finished(this);
             // Status 1 means that the program has reported the error itself.
             const crashed = this._process.get_if_signaled() || this._process.get_exit_status() > 1;
@@ -131,10 +136,15 @@ class Run {
 
         const [content, scale, pointerContent, pointerAt, pointerScale] =
             await new Shell.Screenshot().screenshot_stage_to_content();
+        // The screen may have locked while the shot was pending.
+        if (this.killed || this._finished)
+            return;
+        this.showPreview(content);
         // Open menus are in the picture already. Close them, they hold the input.
         Main.layoutManager.emit('system-modal-opened');
         Main.overview.hide();
 
+        this._stage = {content, scale};
         const writeMonitor = ({x, y, width, height}, file) => writePng(
             content, scale, `${this.folder}/${file}`, x * scale, y * scale, width * scale, height * scale);
         const others = Main.layoutManager.monitors
@@ -145,10 +155,9 @@ class Run {
                 file: `screen-${other.index}.png`,
                 source: other,
             }));
-        await Promise.all([
-            writeMonitor(monitor, 'screen.png'),
-            ...others.map(({source, file}) => writeMonitor(source, file)),
-        ]);
+        for (const {file, source} of others)
+            this._screens.set(file, source);
+        await writeMonitor(monitor, 'screen.png');
 
         let pointer = null;
         if (pointerContent) {
@@ -159,9 +168,38 @@ class Run {
             dir: this.folder,
             monitor: [monitor.x, monitor.y, monitor.width, monitor.height],
             monitor_scale: global.display.get_monitor_scale(monitor.index),
-            scale, pointer, windows, video, recording, can_copy: true,
+            scale, pointer, windows, video, recording, can_copy: true, lazy_screens: true,
             others: others.map(({source, ...other}) => other),
         });
+    }
+
+    showPreview(content) {
+        this.clearPreview();
+        const shot = new St.Widget();
+        shot.add_constraint(new Clutter.BindConstraint({
+            source: global.stage,
+            coordinate: Clutter.BindCoordinate.ALL,
+        }));
+        shot.set_content(content);
+        const shade = new St.Widget({style: 'background-color: rgba(0, 0, 0, 0.45);'});
+        shade.add_constraint(new Clutter.BindConstraint({
+            source: global.stage,
+            coordinate: Clutter.BindCoordinate.ALL,
+        }));
+        const preview = new St.Widget({reactive: true});
+        preview.add_constraint(new Clutter.BindConstraint({
+            source: global.stage,
+            coordinate: Clutter.BindCoordinate.ALL,
+        }));
+        preview.add_child(shot);
+        preview.add_child(shade);
+        Main.layoutManager.screenshotUIGroup.add_child(preview);
+        this._preview = preview;
+    }
+
+    clearPreview() {
+        this._preview?.destroy();
+        this._preview = null;
     }
 
     stop() {
@@ -172,6 +210,7 @@ class Run {
 
     kill() {
         this.killed = true;
+        this.clearPreview();
         this._process.force_exit();
     }
 
@@ -179,13 +218,32 @@ class Run {
         // Only the first window of a capture is the overlay.
         if (this.monitorIndex !== undefined && !this._placed) {
             this._placed = true;
+            const actorOf = () => window.get_compositor_private();
             const skipEffect = () => {
-                const actor = window.get_compositor_private();
+                const actor = actorOf();
                 if (actor)
                     Main.wm.skipNextEffect(actor);
             };
             skipEffect();
+            // GPUI asks for fullscreen after creating the window. That size change
+            // would use the skip, so keep it until the window is mapped.
+            const skipOnSizeChange = (_wm, actor) => {
+                if (actor === actorOf())
+                    Main.wm.skipNextEffect(actor);
+            };
+            const sizeChangeId = global.window_manager.connect('size-change', skipOnSizeChange);
+            let watchingSize = true;
+            const stopWatchingSize = () => {
+                if (watchingSize) {
+                    watchingSize = false;
+                    global.window_manager.disconnect(sizeChangeId);
+                }
+            };
             onceShown(window, () => {
+                stopWatchingSize();
+                if (!window.get_compositor_private())
+                    return;
+                this.clearPreview();
                 window.move_to_monitor(this.monitorIndex);
                 window.activate(global.get_current_time());
                 // The overview keeps the keyboard until it is closed.
@@ -198,9 +256,13 @@ class Run {
                 }
             });
             window.connect('unmanaging', () => {
+                stopWatchingSize();
                 skipEffect();
+                this.clearPreview();
                 this.choosing = false;
                 this._windows.clear();
+                this._screens.clear();
+                this._stage = null;
             });
         } else {
             onceShown(window, () => window.activate(global.get_current_time()));
@@ -232,6 +294,21 @@ class Run {
 
     async _handle(message) {
         switch (message.event) {
+        case 'screen': {
+            try {
+                const source = this._screens.get(message.file);
+                const {content, scale} = this._stage ?? {};
+                if (!source || !content)
+                    throw new Error(`No screen ${message.file}`);
+                const file = `${this.folder}/${message.file}`;
+                await writePng(content, scale, file,
+                    source.x * scale, source.y * scale, source.width * scale, source.height * scale);
+                this._send({file});
+            } catch (e) {
+                this._send({error: e.message});
+            }
+            break;
+        }
         case 'window': {
             const {content, scale, origin} = this._windows.get(message.id);
             const file = `${this.folder}/window.png`;

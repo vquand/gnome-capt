@@ -30,6 +30,7 @@ const ICONS: &[(&str, &str)] = &[
     ("screen", "<rect x='1.5' y='2.5' width='13' height='9' rx='1'/><path d='M5 14h6'/>"),
     ("window", "<rect x='1.5' y='2.5' width='13' height='11' rx='1.5'/><path d='M2 6h12'/>"),
     ("camera", "<path d='M2 5h3l1-2h4l1 2h3v8H2z'/><circle cx='8' cy='8.7' r='2.3'/>"),
+    ("folder", "<path d='M1.5 4.5a1 1 0 0 1 1-1h3l1.2 1.5h6.8a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z'/>"),
     ("video", "<rect x='1.5' y='4' width='9' height='8' rx='1.5'/><path d='M10.5 7l4-2v6l-4-2'/>"),
     ("sound", "<path d='M2 6v4h2.5L8 13V3L4.5 6zM10.5 6a3 3 0 0 1 0 4M12.5 4a6 6 0 0 1 0 8'/>"),
     ("wave", "<path d='M2 7v2M5 4.5v7M8 2v12M11 5v6M14 7v2'/>"),
@@ -171,4 +172,27 @@ pub fn window_options(title: &'static str, size: Size<Pixels>, cx: &App) -> Wind
 pub fn to_gpui(mut image: RgbaImage) -> Arc<RenderImage> {
     image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
     Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+}
+
+/// Turn a picture kept by GPUI back into RGBA pixels.
+pub fn from_gpui(picture: &RenderImage, width: u32, height: u32) -> RgbaImage {
+    let pixels = picture.as_bytes(0).map(<[u8]>::to_vec).unwrap_or_default();
+    let mut image = RgbaImage::from_raw(width, height, pixels).unwrap_or_else(|| RgbaImage::new(width, height));
+    image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{from_gpui, to_gpui};
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn gpui_image_keeps_colours_and_alpha() {
+        let image = RgbaImage::from_fn(3, 2, |x, y| {
+            Rgba([x as u8 * 70, y as u8 * 90, 17 + x as u8, 40 + y as u8 * 100])
+        });
+        let picture = to_gpui(image.clone());
+        assert_eq!(from_gpui(&picture, 3, 2), image);
+    }
 }
