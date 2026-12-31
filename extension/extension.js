@@ -77,6 +77,7 @@ class Run {
         this._windows = new Map();
         this._screens = new Map();
         this._preview = null;
+        this._finished = false;
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE,
         });
@@ -88,6 +89,7 @@ class Run {
         this._stdout = new Gio.DataInputStream({base_stream: this._process.get_stdout_pipe()});
         this._readLine();
         this._process.wait_async(null, () => {
+            this._finished = true;
             // First, so that no error below can block the Print key.
             this.clearPreview();
             this._owner.finished(this);
@@ -120,7 +122,7 @@ class Run {
             const frame = window.get_frame_rect();
             const buffer = window.get_buffer_rect();
             this._windows.set(window.get_id(), {
-                window,
+                content: actor.paint_to_content(null),
                 scale: actor.get_resource_scale(),
                 origin: [buffer.x - monitor.x, buffer.y - monitor.y],
             });
@@ -134,6 +136,9 @@ class Run {
 
         const [content, scale, pointerContent, pointerAt, pointerScale] =
             await new Shell.Screenshot().screenshot_stage_to_content();
+        // The screen may have locked while the shot was pending.
+        if (this.killed || this._finished)
+            return;
         this.showPreview(content);
         // Open menus are in the picture already. Close them, they hold the input.
         Main.layoutManager.emit('system-modal-opened');
@@ -290,25 +295,25 @@ class Run {
     async _handle(message) {
         switch (message.event) {
         case 'screen': {
-            const source = this._screens.get(message.file);
-            const {content, scale} = this._stage ?? {};
-            if (!source || !content)
-                throw new Error(`No screen ${message.file}`);
-            const file = `${this.folder}/${message.file}`;
-            await writePng(content, scale, file,
-                source.x * scale, source.y * scale, source.width * scale, source.height * scale);
-            this._send({file});
+            try {
+                const source = this._screens.get(message.file);
+                const {content, scale} = this._stage ?? {};
+                if (!source || !content)
+                    throw new Error(`No screen ${message.file}`);
+                const file = `${this.folder}/${message.file}`;
+                await writePng(content, scale, file,
+                    source.x * scale, source.y * scale, source.width * scale, source.height * scale);
+                this._send({file});
+            } catch (e) {
+                this._send({error: e.message});
+            }
             break;
         }
         case 'window': {
-            const entry = this._windows.get(message.id);
-            const actor = entry?.window.get_compositor_private();
-            if (!actor)
-                throw new Error('That window is gone');
-            const content = actor.paint_to_content(null);
+            const {content, scale, origin} = this._windows.get(message.id);
             const file = `${this.folder}/window.png`;
-            await writePng(content, entry.scale, file);
-            this._send({file, origin: entry.origin});
+            await writePng(content, scale, file);
+            this._send({file, origin});
             break;
         }
         case 'copy': {

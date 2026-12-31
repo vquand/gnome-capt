@@ -463,12 +463,7 @@ impl Editor {
     }
 
     fn base_image(&self) -> RgbaImage {
-        let (width, height) = self.size;
-        let pixels = self.picture.as_bytes(0).map(<[u8]>::to_vec).unwrap_or_default();
-        let mut image = RgbaImage::from_raw(width, height, pixels)
-            .unwrap_or_else(|| RgbaImage::new(width, height));
-        image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
-        image
+        from_gpui(&self.picture, self.size.0, self.size.1)
     }
 
     fn flatten(&self) -> Result<RgbaImage> {
@@ -516,13 +511,19 @@ impl Editor {
         let file = dir.join(format!("copy-{}.png", std::process::id()));
         draw::save(image, &file)?;
         emit(json!({"event": "copy", "file": file}));
-        // The extension reads the file before it answers.
-        let mut line = String::new();
-        let answer = std::io::stdin().read_line(&mut line).context("cannot copy to the clipboard");
+        // The extension reads the file before it answers. Skip replies to the closed capture screen.
+        let answer = (|| -> Result<()> {
+            loop {
+                let mut line = String::new();
+                let read = std::io::stdin().read_line(&mut line).context("cannot copy to the clipboard")?;
+                anyhow::ensure!(read > 0, "cannot copy to the clipboard");
+                if line.trim() == "{}" {
+                    return Ok(());
+                }
+            }
+        })();
         let _ = std::fs::remove_file(&file);
-        answer?;
-        anyhow::ensure!(!line.is_empty(), "cannot copy to the clipboard");
-        Ok(())
+        answer
     }
 
     fn active_tool(&self) -> Tool {

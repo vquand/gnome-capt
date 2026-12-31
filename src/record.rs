@@ -48,8 +48,14 @@ pub fn run(job: Job) -> Result<()> {
     if has_extension() {
         let stop = stop.clone();
         std::thread::spawn(move || {
-            // Either "stop", or end of file because the extension went away.
-            let _ = std::io::stdin().read_line(&mut String::new());
+            // Ignore late replies from the capture screen; end of file stops recording.
+            loop {
+                let mut line = String::new();
+                match std::io::stdin().read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
             let _ = stop.send(());
         });
     } else {

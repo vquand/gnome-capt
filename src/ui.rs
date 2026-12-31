@@ -172,3 +172,26 @@ pub fn to_gpui(mut image: RgbaImage) -> Arc<RenderImage> {
     image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
     Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
 }
+
+/// Turn a picture kept by GPUI back into RGBA pixels.
+pub fn from_gpui(picture: &RenderImage, width: u32, height: u32) -> RgbaImage {
+    let pixels = picture.as_bytes(0).map(<[u8]>::to_vec).unwrap_or_default();
+    let mut image = RgbaImage::from_raw(width, height, pixels).unwrap_or_else(|| RgbaImage::new(width, height));
+    image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{from_gpui, to_gpui};
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn gpui_image_keeps_colours_and_alpha() {
+        let image = RgbaImage::from_fn(3, 2, |x, y| {
+            Rgba([x as u8 * 70, y as u8 * 90, 17 + x as u8, 40 + y as u8 * 100])
+        });
+        let picture = to_gpui(image.clone());
+        assert_eq!(from_gpui(&picture, 3, 2), image);
+    }
+}
