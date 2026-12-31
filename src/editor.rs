@@ -556,7 +556,7 @@ impl Editor {
         if self.tool == Tool::Move {
             self.selected
                 .and_then(|index| self.drawing.shapes.get(index))
-                .map_or(true, |shape| shape.border)
+                .is_none_or(|shape| shape.border)
         } else {
             self.border
         }
