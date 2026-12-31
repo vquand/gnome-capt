@@ -4,6 +4,22 @@ Screen capturing, annotation, recording, compatible with Wayland
 Start "Screen Capture" from the app grid. An optional GNOME Shell extension makes it replace GNOME's own tool.
 Written in Rust with GPUI.
 
+## Screenshots
+
+![Capture overlay with area selection and the bottom toolbar](docs/screenshots/capture.webp)
+
+*Pick an area, a screen, a window, or switch to recording.*
+
+![Annotation editor showing the tools, colour controls and an annotated screenshot](docs/screenshots/annotate.webp)
+
+*Annotate with arrows, lines, shapes, text, numbered steps, mosaic, blur and crop.*
+
+![Settings window with screenshot, video and audio options](docs/screenshots/settings.webp)
+
+*Choose the format and folder for screenshots, video and sound.*
+
+## Features
+
 - **Screenshot** a screen (any monitor), a window or an area. Drag any edge or corner to resize the area. *Capture* saves it, *Capture and annotate* opens the editor, Ctrl+C copies it.
 - **Annotate**: hand tool to select, move, resize and rotate items and edit text; arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse (outline or filled), text (font, size, color), numbered steps, mosaic, blur, crop. Controls float over the bottom of the picture and show only what fits the chosen tool or selected item. Blur and mosaic strength is remembered.
 - **Record** the screen with no sound, system sound, or the sound of one app. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.

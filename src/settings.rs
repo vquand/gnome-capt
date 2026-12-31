@@ -24,7 +24,7 @@ struct Settings {
 
 pub fn run() -> Result<()> {
     gpui_platform::application().with_assets(Assets).run(|cx| {
-        let options = window_options("Screen Capture Settings", size(px(680.), px(640.)), cx);
+        let options = window_options("Screen Capture Settings", size(px(680.), px(720.)), cx);
         let opened = cx.open_window(options, |_, cx| cx.new(|_| Settings { config: Config::load(), error: None }));
         exit_if_failed(opened, cx);
     });
@@ -135,7 +135,7 @@ impl Render for Settings {
                                     .justify_between()
                                     .gap_4()
                                     .px_4()
-                                    .py_3()
+                                    .py_2()
                                     .child(
                                         div()
                                             .flex()
@@ -154,7 +154,7 @@ impl Render for Settings {
                                     .justify_between()
                                     .gap_4()
                                     .px_4()
-                                    .py_3()
+                                    .py_2()
                                     .child(
                                         div()
                                             .flex()
@@ -236,18 +236,11 @@ impl Render for Settings {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_5()
+                        .gap_4()
                         .px_6()
-                        .py_5()
+                        .py_4()
                         .children(rows)
-                        .when_some(error, |root, error| root.child(error))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .text_center()
-                                .child("Changes are saved automatically."),
-                        ),
+                        .when_some(error, |root, error| root.child(error)),
                 ),
             )
     }
