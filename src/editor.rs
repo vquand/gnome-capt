@@ -1,7 +1,7 @@
 //! The annotation window.
 
 use crate::config::Config;
-use crate::draw::{self, Shape, Tool};
+use crate::draw::{self, Fill, Shape, Tool};
 use crate::ui::*;
 use crate::{emit, emit_failed, emit_saved, has_extension};
 use anyhow::{Context as _, Result};
@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// Inside the runtime folder. The extension uses the same name.
 pub const TEMP_FOLDER: &str = "gnome-capt";
 
-const TOOLS: [(Tool, &str, &str); 13] = [
+const TOOLS: [(Tool, &str, &str); 11] = [
     (Tool::Move, "hand", "Move and select"),
     (Tool::Arrow, "arrow", "Arrow"),
     (Tool::Line, "line", "Line"),
@@ -26,12 +26,8 @@ const TOOLS: [(Tool, &str, &str); 13] = [
     (Tool::Ellipse, "ellipse", "Ellipse"),
     (Tool::Text, "text", "Text"),
     (Tool::Step, "step", "Numbered step"),
-    (Tool::Pixelate, "pixelate", "Mosaic"),
-    (Tool::Blur, "blur", "Blur"),
     (Tool::Crop, "crop", "Crop"),
 ];
-const COLORS: [u32; 8] =
-    [0xe01b24, 0xff7800, 0xf6d32d, 0x33d17a, 0x3584e4, 0x9141ac, 0x000000, 0xffffff];
 /// Distance of the rotation handle above the top edge, in screen pixels.
 /// Small enough to stay inside the padding around the image, so it is always reachable.
 const ROTATE_DISTANCE: f32 = 14.;
@@ -134,13 +130,15 @@ struct Editor {
     tool: Tool,
     color: u32,
     width: f32,
-    filled: bool,
+    fill: Fill,
+    border: bool,
     mosaic_level: f32,
     blur_level: f32,
     fonts: Vec<String>,
     font: String,
     font_size: f32,
     font_menu: bool,
+    color_menu: bool,
     /// Where the image is on screen, and screen pixels per image pixel.
     view: (Bounds<Pixels>, f32),
     /// True until saved: a fresh capture exists nowhere else.
@@ -381,13 +379,15 @@ impl Editor {
             tool: Tool::Arrow,
             color: COLORS[0],
             width: 4.,
-            filled: false,
+            fill: Fill::Transparent,
+            border: true,
             mosaic_level: config.pixelate_level,
             blur_level: config.blur_level,
             font: font.into(),
             fonts,
             font_size: 32.,
             font_menu: false,
+            color_menu: false,
             view: (Bounds::default(), 1.),
             unsaved,
             confirm_close: false,
@@ -536,12 +536,69 @@ impl Editor {
         }
     }
 
+    fn active_fill(&self) -> Fill {
+        if self.tool == Tool::Move {
+            self.selected
+                .and_then(|index| self.drawing.shapes.get(index))
+                .filter(|shape| supports_fill(shape.tool))
+                .map_or(Fill::Transparent, |shape| shape.fill)
+        } else if supports_fill(self.tool) {
+            self.fill
+        } else {
+            Fill::Transparent
+        }
+    }
+
+    fn active_border(&self) -> bool {
+        if !matches!(self.active_fill(), Fill::Mosaic | Fill::Blur) {
+            return true;
+        }
+        if self.tool == Tool::Move {
+            self.selected
+                .and_then(|index| self.drawing.shapes.get(index))
+                .map_or(true, |shape| shape.border)
+        } else {
+            self.border
+        }
+    }
+
     fn active_level(&self) -> f32 {
-        match self.active_tool() {
-            Tool::Blur => self.blur_level,
-            Tool::Pixelate => self.mosaic_level,
+        match self.active_fill() {
+            Fill::Blur => self.blur_level,
+            Fill::Mosaic => self.mosaic_level,
             _ => 5.,
         }
+    }
+
+    fn set_fill(&mut self, fill: Fill, cx: &mut Context<Self>) {
+        self.fill = fill;
+        if !matches!(fill, Fill::Mosaic | Fill::Blur) {
+            self.border = true;
+        }
+        let border = self.border;
+        let level = match fill {
+            Fill::Mosaic => self.mosaic_level,
+            Fill::Blur => self.blur_level,
+            _ => 5.,
+        };
+        self.edit_style(|shape| {
+            if supports_fill(shape.tool) {
+                shape.fill = fill;
+                shape.border = border;
+                if matches!(fill, Fill::Mosaic | Fill::Blur) {
+                    shape.level = level;
+                }
+            }
+        }, cx);
+    }
+
+    fn set_border(&mut self, border: bool, cx: &mut Context<Self>) {
+        self.border = border;
+        self.edit_style(|shape| {
+            if supports_fill(shape.tool) && matches!(shape.fill, Fill::Mosaic | Fill::Blur) {
+                shape.border = border;
+            }
+        }, cx);
     }
 
     fn sync_from_selected(&mut self) {
@@ -551,13 +608,13 @@ impl Editor {
             self.font = shape.font;
             self.font_size = shape.font_size;
             if supports_fill(shape.tool) {
-                self.filled = shape.filled;
-            }
-            if shape.tool == Tool::Pixelate {
-                self.mosaic_level = shape.level;
-            }
-            if shape.tool == Tool::Blur {
-                self.blur_level = shape.level;
+                self.fill = shape.fill;
+                self.border = shape.border;
+                match shape.fill {
+                    Fill::Mosaic => self.mosaic_level = shape.level,
+                    Fill::Blur => self.blur_level = shape.level,
+                    _ => {}
+                }
             }
         }
     }
@@ -660,6 +717,7 @@ impl Editor {
         self.hand_drag = None;
         self.tool = Tool::Text;
         self.font_menu = false;
+        self.color_menu = false;
         self.hover_cursor = CursorStyle::Arrow;
         self.changed(cx);
     }
@@ -752,9 +810,9 @@ impl Editor {
 
     fn set_active_level(&mut self, value: f32, cx: &mut Context<Self>) {
         let value = value.clamp(1., 10.);
-        match self.active_tool() {
-            Tool::Pixelate => self.mosaic_level = value,
-            Tool::Blur => self.blur_level = value,
+        match self.active_fill() {
+            Fill::Mosaic => self.mosaic_level = value,
+            Fill::Blur => self.blur_level = value,
             _ => return,
         }
         if let Some(index) = self.selected.filter(|index| *index < self.drawing.shapes.len()) {
@@ -765,7 +823,7 @@ impl Editor {
             self.drawing.shapes[index].level = value;
         }
         if let Some(shape) = &mut self.current
-            && matches!(shape.tool, Tool::Pixelate | Tool::Blur)
+            && matches!(shape.fill, Fill::Mosaic | Fill::Blur)
         {
             shape.level = value;
         }
@@ -784,6 +842,7 @@ impl Editor {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.font_menu = false;
+        self.color_menu = false;
         if self.tool == Tool::Move {
             let at = self.to_image_raw(event.position);
             if let Some(hit) = self.hit_selected_handle(at) {
@@ -837,10 +896,14 @@ impl Editor {
         }
         let at = self.to_image(event.position);
         let mut shape = Shape::new(self.tool, at, self.color, self.width, self.font.clone(), self.font_size);
-        shape.filled = self.filled;
-        shape.level = match self.tool {
-            Tool::Pixelate => self.mosaic_level,
-            Tool::Blur => self.blur_level,
+        shape.fill = if supports_fill(self.tool) { self.fill } else { Fill::Transparent };
+        shape.border = true;
+        if shape.fill == Fill::Mosaic || shape.fill == Fill::Blur {
+            shape.border = self.border;
+        }
+        shape.level = match self.fill {
+            Fill::Mosaic => self.mosaic_level,
+            Fill::Blur => self.blur_level,
             _ => 5.,
         };
         self.current = Some(shape);
@@ -973,7 +1036,7 @@ impl Editor {
             }
             return;
         }
-        let needs_base = shapes.iter().any(|shape| matches!(shape.tool, Tool::Pixelate | Tool::Blur));
+        let needs_base = shapes.iter().any(Shape::has_effect);
         if needs_base {
             if self.base_copy.is_none() {
                 self.base_copy = Some(self.base_image());
@@ -1116,12 +1179,13 @@ impl Editor {
 
     fn main_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let active = self.active_tool();
-        let show_colors = !matches!(active, Tool::Move | Tool::Crop | Tool::Pixelate | Tool::Blur);
-        let show_thickness = matches!(
-            active,
-            Tool::Arrow | Tool::Line | Tool::Pen | Tool::Highlighter
-                | Tool::Rect | Tool::RoundRect | Tool::Ellipse | Tool::Step
-        );
+        let show_colors = !matches!(active, Tool::Move | Tool::Crop) && self.active_border();
+        let show_thickness = self.active_border()
+            && matches!(
+                active,
+                Tool::Arrow | Tool::Line | Tool::Pen | Tool::Highlighter
+                    | Tool::Rect | Tool::RoundRect | Tool::Ellipse | Tool::Step
+            );
         let show_text = active == Tool::Text;
         let show_edit_text = self.tool == Tool::Move
             && self.selected.is_some_and(|index| {
@@ -1133,21 +1197,21 @@ impl Editor {
         }
         let mut bar = floating_group("main-controls");
         if show_colors {
-            let colors = COLORS.into_iter().enumerate().map(|(i, color)| {
-                div()
-                    .id(("color", i))
-                    .size(px(24.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(rgb(color))
-                    .border_2()
-                    .border_color(if self.color == color { rgb(TEXT) } else { rgb(RAISED) })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.color = color;
-                        this.edit_style(|shape| shape.color = color, cx);
-                    }))
-            });
-            bar = bar.children(colors);
+            bar = bar.child(color_picker(
+                "color",
+                self.color,
+                self.color_menu,
+                cx,
+                |this, _, cx| {
+                    this.color_menu = !this.color_menu;
+                    cx.notify();
+                },
+                |this, color, _, cx| {
+                    this.color = color;
+                    this.color_menu = false;
+                    this.edit_style(|shape| shape.color = color, cx);
+                },
+            ));
         }
         if show_colors && (show_thickness || show_text) {
             bar = bar.child(div().w_2());
@@ -1222,48 +1286,7 @@ impl Editor {
             return None;
         }
         let (outline, solid) = filled_shape_icon(active);
-        Some(
-            div()
-                .id("fill-controls")
-                .occlude()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_1()
-                .p_1()
-                .rounded_3xl()
-                .bg(rgb(PANEL))
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon_button(outline, "Transparent inside", !self.filled).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.filled = false;
-                        this.edit_style(|shape| {
-                            if supports_fill(shape.tool) {
-                                shape.filled = false;
-                            }
-                        }, cx);
-                    },
-                )))
-                .child(icon_button(solid, "Solid inside", self.filled).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.filled = true;
-                        this.edit_style(|shape| {
-                            if supports_fill(shape.tool) {
-                                shape.filled = true;
-                            }
-                        }, cx);
-                    },
-                ))),
-        )
-    }
-
-    fn level_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let active = self.active_tool();
-        if !matches!(active, Tool::Pixelate | Tool::Blur) {
-            return None;
-        }
-        let label = if active == Tool::Blur { "Blur" } else { "Mosaic" };
+        let fill = self.active_fill();
         let level = self.active_level();
         let entity = cx.entity();
         let track = canvas(
@@ -1278,21 +1301,34 @@ impl Editor {
             },
         )
         .size_full();
-        Some(
-            div()
-                .id("level-controls")
-                .occlude()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_3xl()
-                .bg(rgb(PANEL))
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_up))
+        let option = |icon: &'static str, tip: &'static str, value: Fill, cx: &mut Context<Self>| {
+            icon_button(icon, tip, fill == value).on_click(cx.listener(move |this, _, _, cx| {
+                this.set_fill(value, cx);
+            }))
+        };
+        let mut bar = floating_group("fill-controls")
+            .child(option(outline, "Transparent inside", Fill::Transparent, cx))
+            .child(option(solid, "Solid inside", Fill::Solid, cx))
+            .child(option("pixelate", "Mosaic inside", Fill::Mosaic, cx))
+            .child(option("blur", "Blur inside", Fill::Blur, cx));
+        if matches!(fill, Fill::Mosaic | Fill::Blur) {
+            let bordered = self.active_border();
+            bar = bar
+                .child(div().w_2())
+                .child(
+                    icon_button(
+                        if bordered { "border" } else { "no-border" },
+                        if bordered { "Border" } else { "No border" },
+                        bordered,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let border = !this.active_border();
+                        this.set_border(border, cx);
+                    })),
+                );
+            let label = if fill == Fill::Blur { "Blur" } else { "Mosaic" };
+            bar = bar
+                .child(div().w_2())
                 .child(label)
                 .child(
                     div()
@@ -1307,8 +1343,9 @@ impl Editor {
                         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::slider_up))
                         .child(track),
                 )
-                .child(div().w(px(24.)).child(format!("{}", level.round()))),
-        )
+                .child(div().w(px(24.)).child(format!("{}", level.round())));
+        }
+        Some(bar)
     }
 
     fn floating_controls(&self, cx: &mut Context<Self>) -> Div {
@@ -1317,9 +1354,6 @@ impl Editor {
             groups.push(bar.into_any_element());
         }
         if let Some(bar) = self.fill_controls(cx) {
-            groups.push(bar.into_any_element());
-        }
-        if let Some(bar) = self.level_controls(cx) {
             groups.push(bar.into_any_element());
         }
         if let Some(error) = &self.error {
@@ -1379,6 +1413,7 @@ impl Render for Editor {
                     this.tool = tool;
                     this.hover_cursor = CursorStyle::Arrow;
                     this.font_menu = false;
+                    this.color_menu = false;
                     this.changed(cx);
                 }))
             })

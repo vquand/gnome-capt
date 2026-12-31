@@ -12,7 +12,7 @@ Written in Rust with GPUI.
 
 ![Annotation editor showing the tools, colour controls and an annotated screenshot](docs/screenshots/annotate.webp)
 
-*Annotation editor with a hand tool to select, move, resize and rotate items and edit text; arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse (outline or filled), text (font, size, color), numbered steps, mosaic, blur and crop. Controls float over the bottom of the picture and show only what fits the chosen tool or selected item. Blur and mosaic strength is remembered.*
+*Annotation editor with a hand tool to select, move, resize and rotate items and edit text; arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse (transparent, solid, mosaic or blur inside), text (font, size, color), numbered steps and crop. Controls float over the bottom of the picture and show only what fits the chosen tool or selected item. Mosaic and blur fills can drop their border; a single colour button opens the palette above it. Blur and mosaic strength is remembered.*
 
 ## Video recording
 
