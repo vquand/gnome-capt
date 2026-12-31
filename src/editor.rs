@@ -1325,7 +1325,7 @@ pub fn paint_around(outer: Bounds<Pixels>, hole: Bounds<Pixels>, window: &mut Wi
         (outer.origin, point(outer.right(), hole.top())),
         (point(outer.left(), hole.bottom()), point(outer.right(), outer.bottom())),
         (point(outer.left(), hole.top()), point(hole.left(), hole.bottom())),
-        (point(hole.right(), hole.top()), point(outer.right(), outer.bottom())),
+        (point(hole.right(), hole.top()), point(outer.right(), hole.bottom())),
     ] {
         window.paint_quad(fill(Bounds::from_corners(from, to), rgba(0x00000099)));
     }
