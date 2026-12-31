@@ -4,28 +4,36 @@ Screen capturing, annotation, recording, compatible with Wayland
 Start "Screen Capture" from the app grid. An optional GNOME Shell extension makes it replace GNOME's own tool.
 Written in Rust with GPUI.
 
-## Screenshots
+## Screenshots and annotation
 
 ![Capture overlay with area selection and the bottom toolbar](docs/screenshots/capture.webp)
 
-*Pick an area, a screen, a window, or switch to recording.*
+*Pick an area, a screen or a window. Drag any edge or corner to resize the area. Capture saves it, Capture and annotate opens the editor, and Ctrl+C copies it.*
 
 ![Annotation editor showing the tools, colour controls and an annotated screenshot](docs/screenshots/annotate.webp)
 
-*Annotate with arrows, lines, shapes, text, numbered steps, mosaic, blur and crop.*
+*Annotation editor with a hand tool to select, move, resize and rotate items and edit text; arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse (outline or filled), text (font, size, color), numbered steps, mosaic, blur and crop. Controls float over the bottom of the picture and show only what fits the chosen tool or selected item. Blur and mosaic strength is remembered.*
+
+## Video recording
+
+![Video recording overlay with area selection and recording controls](docs/screenshots/video.webp)
+
+*Record the screen or an area with no sound, system sound, or the sound of one app. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.*
+
+- **Fast encoding**: mp4 and mkv use the NVIDIA encoder when there is one with memory to spare, otherwise the CPU. webm always uses the CPU.
+
+## Audio recording
+
+![Audio recording overlay with sound source and record controls](docs/screenshots/audio.webp)
+
+*Record sound only, from the system or one app.*
+
+## Settings
 
 ![Settings window with screenshot, video and audio options](docs/screenshots/settings.webp)
 
-*Choose the format and folder for screenshots, video and sound.*
+*Choose the folder and format for images, video and audio, from the sliders button or by right-clicking the app icon.*
 
-## Features
-
-- **Screenshot** a screen (any monitor), a window or an area. Drag any edge or corner to resize the area. *Capture* saves it, *Capture and annotate* opens the editor, Ctrl+C copies it.
-- **Annotate**: hand tool to select, move, resize and rotate items and edit text; arrow, line, pen, highlighter, rectangle, rounded rectangle, ellipse (outline or filled), text (font, size, color), numbered steps, mosaic, blur, crop. Controls float over the bottom of the picture and show only what fits the chosen tool or selected item. Blur and mosaic strength is remembered.
-- **Record** the screen with no sound, system sound, or the sound of one app. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.
-- **Fast encoding**: mp4 and mkv use the NVIDIA encoder when there is one with memory to spare, otherwise the CPU. webm always uses the CPU.
-- **Record sound only**, from the system or one app.
-- **Settings** (sliders button, or right-click the app icon): folder and format for images, video and audio.
 - **Move the panel** with the arrows button: eight places, remembered for next time.
 
 ## Install
