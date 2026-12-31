@@ -313,9 +313,11 @@ fn escape(text: &str) -> String {
         .collect()
 }
 
+type WidthKey = (String, String, u32);
+
 /// Width of the widest line, in image pixels, measured with the same fonts as `render`.
 fn text_width(text: &str, font: &str, font_size: f32) -> f32 {
-    static WIDTHS: OnceLock<Mutex<HashMap<(String, String, u32), f32>>> = OnceLock::new();
+    static WIDTHS: OnceLock<Mutex<HashMap<WidthKey, f32>>> = OnceLock::new();
     let key = (text.to_string(), font.to_string(), font_size.to_bits());
     let cache = WIDTHS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(width) = cache.lock().ok().and_then(|cache| cache.get(&key).copied()) {

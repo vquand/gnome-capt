@@ -763,10 +763,10 @@ impl Editor {
             }
             self.drawing.shapes[index].level = value;
         }
-        if let Some(shape) = &mut self.current {
-            if matches!(shape.tool, Tool::Pixelate | Tool::Blur) {
-                shape.level = value;
-            }
+        if let Some(shape) = &mut self.current
+            && matches!(shape.tool, Tool::Pixelate | Tool::Blur)
+        {
+            shape.level = value;
         }
         self.changed(cx);
     }
