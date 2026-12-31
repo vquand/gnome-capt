@@ -333,7 +333,7 @@ fn text_width(text: &str, font: &str, font_size: f32) -> f32 {
         );
     }
     let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>{body}</svg>");
-    let measured = usvg::Tree::from_str(&svg, &usvg::Options { fontdb: fonts(), ..Default::default() })
+    let measured = usvg::Tree::from_str(&svg, &svg_options())
         .ok()
         .map(|tree| {
             let bounds = tree.root().abs_bounding_box();
@@ -358,14 +358,27 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
             fonts.load_system_fonts();
             // fontdb maps "sans-serif" to Arial, which most Linux systems lack.
             let sans = ["Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans"].into_iter().find(|name| {
-                fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == name))
+                fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == *name))
             });
             if let Some(name) = sans {
                 fonts.set_sans_serif_family(name);
             }
+            // Text with an unknown font falls back to Serif, so it must resolve too.
+            let serif = ["DejaVu Serif", "Noto Serif", "Liberation Serif"].into_iter().find(|name| {
+                fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == *name))
+            }).or(sans);
+            if let Some(name) = serif {
+                fonts.set_serif_family(name);
+            }
             Arc::new(fonts)
         })
         .clone()
+}
+
+fn svg_options() -> usvg::Options<'static> {
+    let fontdb = fonts();
+    let font_family = fontdb.family_name(&usvg::fontdb::Family::SansSerif).to_string();
+    usvg::Options { fontdb, font_family, ..Default::default() }
 }
 
 /// The annotations alone, on a transparent canvas, `scale` times the image size.
@@ -401,8 +414,7 @@ pub fn render_layer(
         shape.svg(step, &mut svg);
     }
     svg.push_str("</svg>");
-    let options = usvg::Options { fontdb: fonts(), ..Default::default() };
-    let tree = usvg::Tree::from_str(&svg, &options).context("cannot draw annotations")?;
+    let tree = usvg::Tree::from_str(&svg, &svg_options()).context("cannot draw annotations")?;
     resvg::render(&tree, transform, &mut canvas.as_mut());
     Ok(canvas)
 }
