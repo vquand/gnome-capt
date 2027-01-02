@@ -361,7 +361,13 @@ fn probe_streams(file: &Path) -> Result<(bool, bool)> {
 const PREVIEW_MAX_WIDTH: u32 = 720;
 const PREVIEW_MAX_HEIGHT: u32 = 360;
 
-fn probe_video_size(file: &Path) -> Result<[u32; 2]> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VideoOrientation {
+    size: [u32; 2],
+    rotation: u16,
+}
+
+fn probe_video_orientation(file: &Path) -> Result<VideoOrientation> {
     let output = Command::new("ffprobe")
         .args([
             "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -394,10 +400,21 @@ fn probe_video_size(file: &Path) -> Result<[u32; 2]> {
                 .or_else(|| tag.as_str().and_then(|value| value.parse().ok()))
         })
         .unwrap_or(0.);
-    let rotated = ((rotation / 90.).round() as i64).rem_euclid(2) == 1;
+    let rotation = (rotation / 90.).round() as i64;
+    let rotation = rotation.rem_euclid(4) as u16 * 90;
+    let rotated = rotation == 90 || rotation == 270;
     let size = if rotated { [height, width] } else { [width, height] };
     ensure!(size[0] > 0 && size[1] > 0, "video has no size");
-    Ok(size)
+    Ok(VideoOrientation { size, rotation })
+}
+
+fn videoflip_direction(rotation: u16) -> &'static str {
+    match rotation {
+        90 => "90l",
+        180 => "180",
+        270 => "90r",
+        _ => "identity",
+    }
 }
 
 fn preview_size([width, height]: [u32; 2]) -> [u32; 2] {
@@ -438,7 +455,7 @@ fn playback_started_line(line: &str) -> bool {
     line.contains("Setting pipeline to PLAYING") || line.contains("New clock:")
 }
 
-fn playback_args(path: &Path, size: Option<[u32; 2]>, has_audio: bool) -> Vec<String> {
+fn playback_args(path: &Path, size: Option<[u32; 2]>, has_audio: bool, rotation: u16) -> Vec<String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let mut args = Vec::new();
     if size.is_some() {
@@ -457,8 +474,10 @@ fn playback_args(path: &Path, size: Option<[u32; 2]>, has_audio: bool) -> Vec<St
             "!".into(),
             "queue".into(),
             "!".into(),
+            "videoconvert".into(),
+            "!".into(),
             "videoflip".into(),
-            "video-direction=auto".into(),
+            format!("video-direction={}", videoflip_direction(rotation)),
             "!".into(),
             "videoconvert".into(),
             "!".into(),
@@ -886,7 +905,8 @@ fn write_trim(source: &Path, segments: &[Segment], muted: bool, output: &Path) -
             .and_then(|ext| ext.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if has_video && smart_copy_supported(source, &format)? {
+        let orientation = if has_video { probe_video_orientation(source)? } else { VideoOrientation { size: [0, 0], rotation: 0 } };
+        if has_video && orientation.rotation == 0 && smart_copy_supported(source, &format)? {
             let duration = probe_duration(source)?;
             let timing = video_timing(source)?;
             let pieces = plan_video_pieces(segments, duration, &timing.keyframes);
@@ -939,12 +959,37 @@ fn runtime_dir() -> Result<PathBuf> {
     Ok(dirs::runtime_dir().context("no runtime folder")?.join(TEMP_FOLDER))
 }
 
+fn cleanup_stale_previews(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("trim-preview-") else {
+            continue;
+        };
+        let Some(pid) = rest.split('.').next().and_then(|pid| pid.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists() {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_file() || kind.is_symlink()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn preview_path_in(base: &Path, source: &Path) -> Result<PathBuf> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(base)
         .with_context(|| format!("cannot create {}", base.display()))?;
+    cleanup_stale_previews(base);
     let ext = source.extension().and_then(|ext| ext.to_str()).unwrap_or("mp4");
     Ok(base.join(format!("trim-preview-{}.{}", std::process::id(), ext)))
 }
@@ -992,6 +1037,7 @@ struct Trim {
     focus: FocusHandle,
     source: PathBuf,
     kind: String,
+    rotation: u16,
     muted: bool,
     duration: f64,
     segments: Vec<Segment>,
@@ -1032,7 +1078,13 @@ pub fn run(file: PathBuf, kind: String) -> Result<()> {
         .with_context(|| format!("cannot open {}", file.display()))?;
     let duration = probe_duration(&file)?;
     let (has_video, has_audio) = probe_streams(&file)?;
-    let preview_size = if has_video { Some(preview_size(probe_video_size(&file)?)) } else { None };
+    let orientation = if has_video {
+        Some(probe_video_orientation(&file)?)
+    } else {
+        None
+    };
+    let preview_size = orientation.map(|orientation| preview_size(orientation.size));
+    let rotation = orientation.map_or(0, |orientation| orientation.rotation);
     if has_extension() {
         emit(json!({"event": "annotating"}));
     }
@@ -1045,7 +1097,7 @@ pub fn run(file: PathBuf, kind: String) -> Result<()> {
         let source = file.clone();
         let kind = kind.clone();
         let opened = cx.open_window(options, move |window, cx| {
-            let trim = cx.new(|cx| Trim::new(source, kind, duration, has_audio, preview_size, cx));
+            let trim = cx.new(|cx| Trim::new(source, kind, duration, has_audio, preview_size, rotation, cx));
             let entity = trim.clone();
             window.on_window_should_close(cx, move |_, cx| entity.read(cx).busy.is_none());
             window.focus(&trim.read(cx).focus.clone(), cx);
@@ -1063,12 +1115,14 @@ impl Trim {
         duration: f64,
         has_audio: bool,
         preview_size: Option<[u32; 2]>,
+        rotation: u16,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             focus: cx.focus_handle(),
             source,
             kind,
+            rotation,
             muted: false,
             duration,
             segments: vec![Segment { start: 0., end: duration }],
@@ -1366,7 +1420,13 @@ impl Trim {
         .detach();
     }
 
-    fn play_path(&mut self, path: &Path, label: &'static str, cx: &mut Context<Self>) {
+    fn play_path(
+        &mut self,
+        path: &Path,
+        label: &'static str,
+        rotation: u16,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_playback();
         let link = match playback_link(path) {
             Ok(link) => link,
@@ -1376,7 +1436,7 @@ impl Trim {
                 return;
             }
         };
-        let args = playback_args(&link, self.preview_size, self.has_audio && !self.muted);
+        let args = playback_args(&link, self.preview_size, self.has_audio && !self.muted, rotation);
         let mut command = Command::new("gst-launch-1.0");
         command
             .args(args)
@@ -1470,7 +1530,7 @@ impl Trim {
             return;
         }
         let source = self.source.clone();
-        self.play_path(&source, "original", cx);
+        self.play_path(&source, "original", self.rotation, cx);
     }
 
     fn play_edited(&mut self, cx: &mut Context<Self>) {
@@ -1482,7 +1542,7 @@ impl Trim {
             return;
         }
         if let Some(preview) = self.preview.clone() {
-            self.play_path(&preview, "edited", cx);
+            self.play_path(&preview, "edited", 0, cx);
             return;
         }
         let output = match preview_path(&self.source) {
@@ -2443,8 +2503,8 @@ mod tests {
         cut_range, drag_boundary, drag_exceeded, edited_duration, edited_to_source, format_time,
         is_full, is_modified, move_part, nearest_handle, plan_video_pieces, playback_args,
         playback_link_in, playback_started_line, preview_path_in, preview_size, probe_duration,
-        probe_streams, probe_video_size, smart_copy_supported, timeline_parts, unique_output,
-        work_dir, write_trim,
+        probe_streams, probe_video_orientation, smart_copy_supported,
+        timeline_parts, unique_output, videoflip_direction, work_dir, write_trim,
     };
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -2555,16 +2615,18 @@ mod tests {
 
     #[test]
     fn playback_args_embed_video_and_play_audio() {
-        let video = playback_args(Path::new("/tmp/a b'c.mp4"), Some([640, 360]), true);
+        let video = playback_args(Path::new("/tmp/a b'c.mp4"), Some([640, 360]), true, 0);
         assert!(video.contains(&"location=a b'c.mp4".to_string()));
-        assert!(video.contains(&"videoflip".to_string()));
-        assert!(video.contains(&"video-direction=auto".to_string()));
+        let flip = video.iter().position(|arg| arg == "videoflip").unwrap();
+        assert_eq!(video[flip + 1], "video-direction=identity");
+        assert_eq!(video[flip - 2], "videoconvert");
+        assert_eq!(video[flip + 3], "videoconvert");
         assert!(video.contains(&"video/x-raw,format=RGBA,width=640,height=360".to_string()));
         assert!(video.contains(&"fdsink".to_string()));
         assert!(video.contains(&"sync=true".to_string()));
         assert!(video.contains(&"autoaudiosink".to_string()));
         assert!(video.contains(&"-q".to_string()));
-        let audio = playback_args(Path::new("/tmp/a.flac"), None, true);
+        let audio = playback_args(Path::new("/tmp/a.flac"), None, true, 0);
         assert!(!audio.contains(&"fdsink".to_string()));
         assert!(!audio.contains(&"-q".to_string()));
         assert!(audio.contains(&"autoaudiosink".to_string()));
@@ -2789,11 +2851,18 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        assert_eq!(probe_video_size(&source).unwrap(), [160, 120]);
-        assert_eq!(probe_video_size(&rotated).unwrap(), [120, 160]);
-        let [width, height] = preview_size(probe_video_size(&rotated).unwrap());
-        let args = playback_args(Path::new("rotated.mp4"), Some([width, height]), false);
+        assert_eq!(probe_video_orientation(&source).unwrap().size, [160, 120]);
+        let orientation = probe_video_orientation(&rotated).unwrap();
+        assert_eq!(orientation.size, [120, 160]);
+        let [width, height] = preview_size(orientation.size);
+        assert_eq!(orientation.rotation, 90);
+        assert_eq!(orientation.size, [120, 160]);
+        assert_eq!(videoflip_direction(90), "90l");
+        assert_eq!(videoflip_direction(180), "180");
+        assert_eq!(videoflip_direction(270), "90r");
+        let args = playback_args(Path::new("rotated.mp4"), Some([width, height]), false, 90);
         assert!(args.contains(&"videoflip".to_string()));
+        assert!(args.contains(&"video-direction=90l".to_string()));
         assert!(args.contains(&format!("video/x-raw,format=RGBA,width={width},height={height}")));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2853,7 +2922,7 @@ mod tests {
         std::fs::write(&source, b"media").unwrap();
         let link = playback_link_in(&dir, &source).unwrap();
         assert_eq!(std::fs::canonicalize(&link).unwrap(), std::fs::canonicalize(&source).unwrap());
-        let args = playback_args(&link, None, true);
+        let args = playback_args(&link, None, true, 0);
         let location = args.iter().find(|arg| arg.starts_with("location=")).unwrap();
         assert!(location.contains("trim-play-"));
         assert!(!location.contains('\\') && !location.contains('\'') && !location.contains('"'));
@@ -2918,6 +2987,108 @@ mod tests {
         assert!(!stale.exists());
         assert!(live.exists());
         drop(work);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_colored_video(path: &Path, format: &str) {
+        let mut command = Command::new("ffmpeg");
+        command.args([
+            "-v", "error", "-y", "-f", "lavfi", "-i",
+            "color=red:size=160x120:rate=30:duration=4",
+            "-vf",
+            "drawbox=x=80:y=0:w=80:h=60:color=green:t=fill,drawbox=x=0:y=60:w=80:h=60:color=blue:t=fill,drawbox=x=80:y=60:w=80:h=60:color=yellow:t=fill",
+        ]);
+        if format == "webm" {
+            command.args([
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-g", "30", "-b:v", "150k",
+                "-deadline", "realtime", "-cpu-used", "8",
+            ]);
+        } else {
+            command.args([
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30",
+                "-sc_threshold", "0",
+            ]);
+        }
+        assert!(command.arg(path).status().unwrap().success());
+    }
+
+    fn corner_colors(data: &[u8], width: usize, height: usize) -> [char; 4] {
+        [
+            (width / 4, height / 4),
+            (3 * width / 4, height / 4),
+            (width / 4, 3 * height / 4),
+            (3 * width / 4, 3 * height / 4),
+        ]
+        .map(|(x, y)| {
+            let offset = (y * width + x) * 3;
+            let (r, g, b) = (data[offset], data[offset + 1], data[offset + 2]);
+            if r > 180 && g < 100 && b < 100 {
+                'R'
+            } else if g > 100 && r < 100 && b < 100 {
+                'G'
+            } else if b > 180 && r < 100 && g < 100 {
+                'B'
+            } else if r > 180 && g > 180 && b < 100 {
+                'Y'
+            } else {
+                '?'
+            }
+        })
+    }
+
+    #[test]
+    fn rotated_video_trim_has_consistent_orientation() {
+        let dir = temp_dir("rotated-trim");
+        for format in ["mp4", "webm", "mkv"] {
+            let base = dir.join(format!("base.{format}"));
+            make_colored_video(&base, format);
+            let source = dir.join(format!("rotated.{format}"));
+            assert!(
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
+                    .arg(&base)
+                    .args(["-c", "copy"])
+                    .arg(&source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(probe_video_orientation(&source).unwrap().rotation, 90, "{format}");
+            let output = dir.join(format!("trimmed.{format}"));
+            write_trim(&source, &[seg(0.5, 3.5)], false, &output).unwrap();
+            let orientation = probe_video_orientation(&output).unwrap();
+            assert_eq!(orientation.rotation, 0, "{format} output keeps rotation metadata");
+            assert_eq!(orientation.size, [120, 160], "{format} output display size");
+            let frames = video_frames(&output);
+            assert!((89..=91).contains(&frames), "{format} frames {frames}");
+            let raw = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&output)
+                .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(raw.status.success(), "{format} decode failed");
+            let [width, height] = orientation.size;
+            let frame_bytes = width as usize * height as usize * 3;
+            assert_eq!(raw.stdout.len(), frames * frame_bytes, "{format} frame size");
+            for frame in [0, frames / 2, frames - 1] {
+                let data = &raw.stdout[frame * frame_bytes..(frame + 1) * frame_bytes];
+                let colors = corner_colors(data, width as usize, height as usize);
+                assert_eq!(colors, ['G', 'Y', 'R', 'B'], "{format} frame {frame}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_previews_are_cleaned() {
+        let dir = temp_dir("stale-preview");
+        let stale = dir.join("trim-preview-4294967295.mp4");
+        std::fs::write(&stale, b"screen").unwrap();
+        let source = dir.join("recording.mp4");
+        let preview = preview_path_in(&dir, &source).unwrap();
+        assert!(!stale.exists());
+        assert!(preview.starts_with(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
