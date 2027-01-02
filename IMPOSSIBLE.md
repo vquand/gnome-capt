@@ -121,21 +121,26 @@ These failures already happened and looked like unrelated bugs at first.
   `concat` re-encode. Rebuild audio with `-filter_complex` `atrim`/`asetpts` +
   `concat` so audio cuts stay exact. FLAC and WAV stay lossless. Muted video
   omits audio from output and playback. Keep trim work files in a private
-  folder on the output filesystem, not tmpfs.
+  folder on the output filesystem, not tmpfs, and remove stale
+  `.gnome-capt-trim-<dead-pid>-*` folders before starting work.
 - **Playback stays in the trim window:** do not spawn `gst-play-1.0`, which
   opens a separate player window. `gst-launch-1.0` decodes video to raw RGBA
   through `fdsink fd=1 sync=true`; the Rust thread reads fixed-size frames and
   GPUI paints them in the same window, while `autoaudiosink` plays sound. Keep
   `sync=true` so video follows the audio clock, and use `video/x-raw` caps so
-  `decodebin` links the video branch rather than the audio branch. Play through
-  a safe symlink in the private runtime folder because `gst-launch` parses file
-  names; ignore `attached_pic` cover art when probing video. The playback clock
-  starts at the first video frame, not process spawn.
+  `decodebin` links the video branch rather than the audio branch. Put
+  `videoflip video-direction=auto` before scaling so rotated videos are not
+  stretched. Play through a safe symlink in the private runtime folder because
+  `gst-launch` parses file names; ignore `attached_pic` cover art when probing
+  video. The video playback clock starts at the first frame; audio-only
+  playback omits `-q` and starts the clock when `gst-launch` reports PLAYING or
+  a new clock.
 - `ffmpeg` and `ffprobe` are required for trimming; `gst-launch-1.0` and the
   GStreamer base/good plugins are required for embedded playback. Keep the
-  runtime preview file under the private runtime folder and remove it when
-  edits change or the editor closes. Reserve output names with `create_new` so
-  two trim windows cannot overwrite each other.
+  preview file and its work folder in a private cache folder on disk, not
+  tmpfs, and remove the preview when edits change or the editor closes. Reserve
+  output names with `create_new` so two trim windows cannot overwrite each
+  other.
 - Background preview and save work must block closing the window; otherwise the
   process exits while ffmpeg keeps writing an orphaned preview or partial file.
 - **Trim tests need real ffmpeg:** the integration tests spawn `ffmpeg` and

@@ -8,11 +8,12 @@ use gpui::{prelude::*, *};
 use serde_json::{Value, json};
 use image::RgbaImage;
 use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -433,21 +434,31 @@ fn playback_link(path: &Path) -> Result<PathBuf> {
     playback_link_in(&runtime_dir()?, path)
 }
 
+fn playback_started_line(line: &str) -> bool {
+    line.contains("Setting pipeline to PLAYING") || line.contains("New clock:")
+}
+
 fn playback_args(path: &Path, size: Option<[u32; 2]>, has_audio: bool) -> Vec<String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let mut args = vec![
-        "-q".into(),
+    let mut args = Vec::new();
+    if size.is_some() {
+        args.push("-q".into());
+    }
+    args.extend([
         "filesrc".into(),
         format!("location={name}"),
         "!".into(),
         "decodebin".into(),
         "name=d".into(),
-    ];
+    ]);
     if let Some([width, height]) = size {
         args.extend([
             "d.".into(),
             "!".into(),
             "queue".into(),
+            "!".into(),
+            "videoflip".into(),
+            "video-direction=auto".into(),
             "!".into(),
             "videoconvert".into(),
             "!".into(),
@@ -555,8 +566,33 @@ impl Drop for WorkDir {
     }
 }
 
+fn cleanup_stale_work_dirs(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(".gnome-capt-trim-") else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|pid| pid.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists() {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn work_dir(output: &Path) -> Result<WorkDir> {
     let base = output.parent().context("output has no folder")?;
+    cleanup_stale_work_dirs(base);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -903,9 +939,26 @@ fn runtime_dir() -> Result<PathBuf> {
     Ok(dirs::runtime_dir().context("no runtime folder")?.join(TEMP_FOLDER))
 }
 
-fn preview_path(source: &Path) -> Result<PathBuf> {
+fn preview_path_in(base: &Path, source: &Path) -> Result<PathBuf> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(base)
+        .with_context(|| format!("cannot create {}", base.display()))?;
     let ext = source.extension().and_then(|ext| ext.to_str()).unwrap_or("mp4");
-    Ok(runtime_dir()?.join(format!("trim-preview-{}.{}", std::process::id(), ext)))
+    Ok(base.join(format!("trim-preview-{}.{}", std::process::id(), ext)))
+}
+
+fn preview_path(source: &Path) -> Result<PathBuf> {
+    let base = dirs::cache_dir()
+        .map(|dir| dir.join("gnome-capt"))
+        .unwrap_or_else(|| {
+            source
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(".gnome-capt")
+        });
+    preview_path_in(&base, source)
 }
 
 fn unique_output(source: &Path) -> Result<PathBuf> {
@@ -958,6 +1011,7 @@ struct Trim {
     playback: Option<Child>,
     playback_link: Option<PathBuf>,
     frame_reader: Option<JoinHandle<()>>,
+    clock_signal: Option<Arc<AtomicBool>>,
     playback_id: u64,
     playing: Option<&'static str>,
     play_started: Option<Instant>,
@@ -1034,6 +1088,7 @@ impl Trim {
             playback: None,
             playback_link: None,
             frame_reader: None,
+            clock_signal: None,
             playback_id: 0,
             playing: None,
             play_started: None,
@@ -1083,6 +1138,7 @@ impl Trim {
         if let Some(link) = self.playback_link.take() {
             let _ = std::fs::remove_file(link);
         }
+        self.clock_signal = None;
         self.playing = None;
         self.play_started = None;
         self.frame_slot = None;
@@ -1241,6 +1297,11 @@ impl Trim {
                         if this.playback_id != id {
                             return true;
                         }
+                        if this.play_started.is_none()
+                            && this.clock_signal.as_ref().is_some_and(|signal| signal.load(Ordering::Relaxed))
+                        {
+                            this.play_started = Some(Instant::now());
+                        }
                         let result = match this.playback.as_mut() {
                             Some(child) => child.try_wait(),
                             None => return true,
@@ -1262,6 +1323,7 @@ impl Trim {
                                 }
                                 this.playback = None;
                                 this.play_started = None;
+                                this.clock_signal = None;
                                 this.playing = None;
                                 if !status.success() {
                                     this.error = Some(format!("playback failed ({status})"));
@@ -1286,6 +1348,7 @@ impl Trim {
                                     let _ = std::fs::remove_file(link);
                                 }
                                 this.play_started = None;
+                                this.clock_signal = None;
                                 this.playing = None;
                                 this.frame_slot = None;
                                 this.error = Some(format!("playback failed: {error}"));
@@ -1318,7 +1381,7 @@ impl Trim {
         command
             .args(args)
             .stdin(Stdio::null())
-            .stdout(if self.preview_size.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(parent) = link.parent() {
             command.current_dir(parent);
@@ -1332,6 +1395,7 @@ impl Trim {
         match command.spawn() {
             Ok(mut child) => {
                 let mut reader_handle = None;
+                let mut clock_signal = None;
                 let slot = if let Some([width, height]) = self.preview_size {
                     match child.stdout.take() {
                         Some(mut stdout) => {
@@ -1352,6 +1416,18 @@ impl Trim {
                         None => None,
                     }
                 } else {
+                    if let Some(stdout) = child.stdout.take() {
+                        let signal = Arc::new(AtomicBool::new(false));
+                        let reader_signal = signal.clone();
+                        reader_handle = Some(std::thread::spawn(move || {
+                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                                if playback_started_line(&line) {
+                                    reader_signal.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }));
+                        clock_signal = Some(signal);
+                    }
                     None
                 };
                 let video_frames = slot.is_some();
@@ -1359,10 +1435,15 @@ impl Trim {
                 let id = self.playback_id;
                 self.frame_slot = slot.clone();
                 self.frame_reader = reader_handle;
+                self.clock_signal = clock_signal.clone();
                 self.playback_link = Some(link);
                 self.playback = Some(child);
                 self.playing = Some(label);
-                self.play_started = if video_frames { None } else { Some(Instant::now()) };
+                self.play_started = if video_frames || clock_signal.is_some() {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
                 self.play_elapsed = 0.;
                 self.play_time = Some(if label == "edited" {
                     edited_to_source(&self.segments, 0.)
@@ -2361,8 +2442,9 @@ mod tests {
         Handle, PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, Segment, VideoPiece, cut_after, cut_before,
         cut_range, drag_boundary, drag_exceeded, edited_duration, edited_to_source, format_time,
         is_full, is_modified, move_part, nearest_handle, plan_video_pieces, playback_args,
-        playback_link_in, preview_size, probe_duration, probe_streams, probe_video_size,
-        smart_copy_supported, timeline_parts, unique_output, work_dir, write_trim,
+        playback_link_in, playback_started_line, preview_path_in, preview_size, probe_duration,
+        probe_streams, probe_video_size, smart_copy_supported, timeline_parts, unique_output,
+        work_dir, write_trim,
     };
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -2475,13 +2557,20 @@ mod tests {
     fn playback_args_embed_video_and_play_audio() {
         let video = playback_args(Path::new("/tmp/a b'c.mp4"), Some([640, 360]), true);
         assert!(video.contains(&"location=a b'c.mp4".to_string()));
+        assert!(video.contains(&"videoflip".to_string()));
+        assert!(video.contains(&"video-direction=auto".to_string()));
         assert!(video.contains(&"video/x-raw,format=RGBA,width=640,height=360".to_string()));
         assert!(video.contains(&"fdsink".to_string()));
         assert!(video.contains(&"sync=true".to_string()));
         assert!(video.contains(&"autoaudiosink".to_string()));
+        assert!(video.contains(&"-q".to_string()));
         let audio = playback_args(Path::new("/tmp/a.flac"), None, true);
         assert!(!audio.contains(&"fdsink".to_string()));
+        assert!(!audio.contains(&"-q".to_string()));
         assert!(audio.contains(&"autoaudiosink".to_string()));
+        assert!(playback_started_line("Setting pipeline to PLAYING ..."));
+        assert!(playback_started_line("New clock: GstPulseSinkClock"));
+        assert!(!playback_started_line("Setting pipeline to PAUSED ..."));
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -2702,6 +2791,10 @@ mod tests {
         assert!(status.success());
         assert_eq!(probe_video_size(&source).unwrap(), [160, 120]);
         assert_eq!(probe_video_size(&rotated).unwrap(), [120, 160]);
+        let [width, height] = preview_size(probe_video_size(&rotated).unwrap());
+        let args = playback_args(Path::new("rotated.mp4"), Some([width, height]), false);
+        assert!(args.contains(&"videoflip".to_string()));
+        assert!(args.contains(&format!("video/x-raw,format=RGBA,width={width},height={height}")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2798,6 +2891,33 @@ mod tests {
         let path = work.0.clone();
         drop(work);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_path_is_a_private_cache_folder() {
+        let dir = temp_dir("preview-cache");
+        let source = dir.join("recording.mp4");
+        let path = preview_path_in(&dir, &source).unwrap();
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(path.file_name().unwrap().to_string_lossy().rsplit('.').next(), Some("mp4"));
+        assert!(dir.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_work_folders_are_cleaned() {
+        let dir = temp_dir("stale-work");
+        let stale = dir.join(".gnome-capt-trim-4294967295-1-0");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("piece.mp4"), b"x").unwrap();
+        let live = dir.join(format!(".gnome-capt-trim-{}-1-0", std::process::id()));
+        std::fs::create_dir_all(&live).unwrap();
+        let output = dir.join("out.mp4");
+        let work = work_dir(&output).unwrap();
+        assert!(!stale.exists());
+        assert!(live.exists());
+        drop(work);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
