@@ -34,6 +34,9 @@ pub struct Area {
     pub rect: [i32; 4],
     pub pixels: [u32; 2],
     pub pointer: bool,
+    /// Record this Mutter window instead of the rectangle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,7 +94,10 @@ fn record(job: Job, stop: Sender<()>, stopped: Receiver<()>) -> Result<(PathBuf,
         _ => Some("@DEFAULT_MONITOR@".into()),
     };
     let cast = job.video.as_ref().map(|area| ScreenCast::start(area, has_extension(), stop)).transpose()?;
-    let video = cast.as_ref().zip(job.video.as_ref()).map(|(cast, area)| (cast.node, area.pixels));
+    let video = cast
+        .as_ref()
+        .zip(job.video.as_ref())
+        .map(|(cast, area)| (cast.node, area.pixels, area.window.is_some()));
 
     let file_name = path.file_name().context("no file name")?.to_string_lossy();
     let spawn = |nvidia: bool| {
@@ -184,7 +190,12 @@ fn finish(gst: &mut Child) -> Result<()> {
     bail!("GStreamer did not finish the file")
 }
 
-fn pipeline(format: &str, video: Option<(u32, [u32; 2])>, device: Option<&str>, nvidia: bool) -> Vec<String> {
+fn pipeline(
+    format: &str,
+    video: Option<(u32, [u32; 2], bool)>,
+    device: Option<&str>,
+    nvidia: bool,
+) -> Vec<String> {
     let mut text = String::new();
     let mux = match format {
         // Fragments keep the file playable if the stream ends without warning, which is
@@ -194,9 +205,10 @@ fn pipeline(format: &str, video: Option<(u32, [u32; 2])>, device: Option<&str>, 
         "mkv" => "matroskamux name=mux",
         _ => "",
     };
-    if let Some((node, [width, height])) = video {
+    if let Some((node, [width, height], window)) = video {
         // The NVIDIA encoder takes the screen's own pixels and converts them on the card.
         let convert = if nvidia { "" } else { "videoconvert !" };
+        let scale = if window { "videoscale add-borders=true" } else { "videoscale" };
         let pixels = if nvidia { "" } else { "format=I420," };
         let encoder = if nvidia {
             "nvh264enc preset=p1 tune=low-latency rc-mode=vbr const-quality=21 gop-size=120 ! video/x-h264,profile=high ! h264parse"
@@ -207,7 +219,7 @@ fn pipeline(format: &str, video: Option<(u32, [u32; 2])>, device: Option<&str>, 
         };
         text += &format!(
             "pipewiresrc path={node} do-timestamp=true keepalive-time=100 resend-last=true ! queue ! \
-             {convert} videoscale ! videorate ! \
+             {convert} {scale} ! videorate ! \
              video/x-raw,{pixels}framerate=30/1,width={},height={},pixel-aspect-ratio=1/1 ! \
              queue ! {encoder} ! queue ! mux. ",
             // 4:2:0 video needs even sizes.
@@ -251,11 +263,19 @@ impl ScreenCast {
         let session = proxy(session, "org.gnome.Mutter.ScreenCast.Session")?;
 
         let [x, y, w, h] = area.rect;
-        let options = HashMap::from([
-            ("cursor-mode", Variant::from(area.pointer as u32)),
-            ("is-recording", Variant::from(quiet)),
-        ]);
-        let stream: OwnedObjectPath = session.call("RecordArea", &(x, y, w, h, options))?;
+        let cursor = ("cursor-mode", Variant::from(area.pointer as u32));
+        let recording = ("is-recording", Variant::from(quiet));
+        let stream: OwnedObjectPath = if let Some(window) = area.window {
+            let options = HashMap::from([
+                ("window-id", Variant::from(window)),
+                cursor,
+                recording,
+            ]);
+            session.call("RecordWindow", &(options,))?
+        } else {
+            let options = HashMap::from([cursor, recording]);
+            session.call("RecordArea", &(x, y, w, h, options))?
+        };
         let stream = proxy(stream, "org.gnome.Mutter.ScreenCast.Stream")?;
         let mut added = stream.receive_signal("PipeWireStreamAdded")?;
         let mut closed = session.receive_signal("Closed")?;
@@ -474,5 +494,28 @@ mod tests {
     fn lists_each_playing_app_once() {
         let names: Vec<_> = running_apps(&graph()).into_iter().map(|(app, _)| app.name).collect();
         assert_eq!(names, ["Music"]);
+    }
+
+    #[test]
+    fn area_window_is_optional() {
+        let plain: Area = serde_json::from_str(
+            r#"{"rect":[0,0,100,100],"pixels":[100,100],"pointer":false}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.window, None);
+        let job = Job {
+            video: Some(Area { window: Some(42), ..plain }),
+            sound: Sound::Off,
+        };
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back.video.unwrap().window, Some(42));
+    }
+
+    #[test]
+    fn window_recording_preserves_aspect() {
+        let window = pipeline("mp4", Some((1, [640, 400], true)), None, false).join(" ");
+        assert!(window.contains("videoscale add-borders=true"));
+        let area = pipeline("mp4", Some((1, [640, 400], false)), None, false).join(" ");
+        assert!(!area.contains("add-borders"));
     }
 }

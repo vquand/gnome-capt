@@ -6,6 +6,7 @@ mod overlay;
 mod record;
 mod settings;
 mod standalone;
+mod trim;
 mod ui;
 
 use anyhow::{Context as _, Result, bail};
@@ -67,8 +68,9 @@ fn run() -> Result<()> {
         }
         ["annotate", file, "--no-copy"] => editor::run(file.into(), false),
         ["annotate", file] => editor::run(file.into(), has_extension()),
+        ["trim", file, kind] => trim::run(file.into(), kind.into()),
         ["record", job] => record::run(serde_json::from_str(job).context("bad record job")?),
-        _ => bail!("usage: gnome-capt [settings | annotate FILE]\nWithout arguments it opens the capture screen."),
+        _ => bail!("usage: gnome-capt [settings | annotate FILE | trim FILE KIND]\nWithout arguments it opens the capture screen."),
     }
 }
 

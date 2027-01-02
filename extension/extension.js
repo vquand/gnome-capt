@@ -47,6 +47,26 @@ function findProgram() {
     return GLib.find_program_in_path('gnome-capt');
 }
 
+function programSignature(path) {
+    if (!path)
+        return '';
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'standard::size,time::modified,time::modified-usec,unix::inode,unix::device',
+            Gio.FileQueryInfoFlags.NONE, null);
+        return [
+            path,
+            info.get_attribute_as_string('standard::size'),
+            info.get_attribute_as_string('time::modified'),
+            info.get_attribute_as_string('time::modified-usec'),
+            info.get_attribute_as_string('unix::inode'),
+            info.get_attribute_as_string('unix::device'),
+        ].join('\0');
+    } catch {
+        return '';
+    }
+}
+
 async function writePng(content, scale, path, x = 0, y = 0, width = -1, height = -1) {
     const stream = Gio.File.new_for_path(path).replace(null, false, Gio.FileCreateFlags.PRIVATE, null);
     await Shell.Screenshot.composite_to_stream(
@@ -74,10 +94,16 @@ const INTERFACE = `
 class Run {
     constructor(owner, args) {
         this._owner = owner;
+        this.program = owner.program;
+        this.programSignature = programSignature(owner.program);
         this._windows = new Map();
         this._screens = new Map();
         this._preview = null;
         this._finished = false;
+        this._overlayLock = false;
+        this.discarded = false;
+        this._window = null;
+        this._monitor = null;
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE,
         });
@@ -90,6 +116,7 @@ class Run {
         this._readLine();
         this._process.wait_async(null, () => {
             this._finished = true;
+            this.releaseUnredirect();
             // First, so that no error below can block the Print key.
             this.clearPreview();
             this._owner.finished(this);
@@ -105,8 +132,10 @@ class Run {
     async sendDesktop(video, recording) {
         // Until the overlay closes, so that a second Print does not open another one.
         this.choosing = true;
+        this.holdUnredirect();
         const monitor = Main.layoutManager.currentMonitor;
         this.monitorIndex = monitor.index;
+        this._monitor = monitor;
         this.folder = GLib.build_filenamev(
             [GLib.get_user_runtime_dir(), 'gnome-capt', GLib.uuid_string_random()]);
         if (GLib.mkdir_with_parents(this.folder, 0o700) !== 0)
@@ -131,6 +160,7 @@ class Run {
                 title: window.title ?? '',
                 app: Shell.WindowTracker.get_default().get_window_app(window)?.get_name() ?? 'Window',
                 rect: [frame.x - monitor.x, frame.y - monitor.y, frame.width, frame.height],
+                buffer: [buffer.x - monitor.x, buffer.y - monitor.y, buffer.width, buffer.height],
             });
         }
 
@@ -157,18 +187,18 @@ class Run {
             }));
         for (const {file, source} of others)
             this._screens.set(file, source);
-        await writeMonitor(monitor, 'screen.png');
-
+        const writing = [writeMonitor(monitor, 'screen.png')];
         let pointer = null;
         if (pointerContent) {
-            await writePng(pointerContent, 1, `${this.folder}/pointer.png`);
+            writing.push(writePng(pointerContent, 1, `${this.folder}/pointer.png`));
             pointer = {x: pointerAt.x - monitor.x, y: pointerAt.y - monitor.y, scale: pointerScale};
         }
+        await Promise.all(writing);
         this._send({
             dir: this.folder,
             monitor: [monitor.x, monitor.y, monitor.width, monitor.height],
             monitor_scale: global.display.get_monitor_scale(monitor.index),
-            scale, pointer, windows, video, recording, can_copy: true, lazy_screens: true,
+            scale, pointer, windows, video, recording, can_copy: true, can_live_video: true, can_capture_now: true, lazy_screens: true,
             others: others.map(({source, ...other}) => other),
         });
     }
@@ -202,6 +232,21 @@ class Run {
         this._preview = null;
     }
 
+    // A transparent fullscreen surface can be scanned out as opaque black.
+    holdUnredirect() {
+        if (this._overlayLock)
+            return;
+        this._overlayLock = true;
+        global.compositor.disable_unredirect();
+    }
+
+    releaseUnredirect() {
+        if (!this._overlayLock)
+            return;
+        this._overlayLock = false;
+        global.compositor.enable_unredirect();
+    }
+
     stop() {
         // End of file tells the program to stop recording, or to give up waiting.
         if (!this._stdin.is_closed())
@@ -218,6 +263,7 @@ class Run {
         // Only the first window of a capture is the overlay.
         if (this.monitorIndex !== undefined && !this._placed) {
             this._placed = true;
+            this._window = window;
             const actorOf = () => window.get_compositor_private();
             const skipEffect = () => {
                 const actor = actorOf();
@@ -259,10 +305,12 @@ class Run {
                 stopWatchingSize();
                 skipEffect();
                 this.clearPreview();
+                this.releaseUnredirect();
                 this.choosing = false;
                 this._windows.clear();
                 this._screens.clear();
                 this._stage = null;
+                this._window = null;
             });
         } else {
             onceShown(window, () => window.activate(global.get_current_time()));
@@ -294,6 +342,38 @@ class Run {
 
     async _handle(message) {
         switch (message.event) {
+        case 'capture': {
+            try {
+                const actor = this._window?.get_compositor_private();
+                const hidden = actor?.visible;
+                if (hidden)
+                    actor.hide();
+                let shot;
+                try {
+                    shot = await new Shell.Screenshot().screenshot_stage_to_content();
+                } finally {
+                    if (hidden && this._window?.get_compositor_private())
+                        actor.show();
+                }
+                if (this.killed || this._finished)
+                    return;
+                const [content, scale, pointerContent, pointerAt, pointerScale] = shot;
+                const [x, y, width, height] = message.monitor;
+                const file = `${this.folder}/fresh.png`;
+                await writePng(content, scale, file,
+                    x * scale, y * scale, width * scale, height * scale);
+                let pointer = null;
+                if (message.pointer && pointerContent) {
+                    const pointerFile = `${this.folder}/fresh-pointer.png`;
+                    await writePng(pointerContent, 1, pointerFile);
+                    pointer = {file: pointerFile, x: pointerAt.x - x, y: pointerAt.y - y, scale: pointerScale};
+                }
+                this._send({file, scale, pointer});
+            } catch (e) {
+                this._send({error: e.message});
+            }
+            break;
+        }
         case 'screen': {
             try {
                 const source = this._screens.get(message.file);
@@ -310,10 +390,59 @@ class Run {
             break;
         }
         case 'window': {
-            const {content, scale, origin} = this._windows.get(message.id);
-            const file = `${this.folder}/window.png`;
-            await writePng(content, scale, file);
-            this._send({file, origin});
+            try {
+                let entry;
+                if (message.live) {
+                    const actor = global.get_window_actors()
+                        .find(candidate => candidate.metaWindow.get_id() === message.id);
+                    if (!actor)
+                        throw new Error('Window is gone');
+                    const buffer = actor.metaWindow.get_buffer_rect();
+                    const monitor = this._monitor;
+                    let pointer = null;
+                    let pointerError = null;
+                    if (message.pointer) {
+                        try {
+                            const [, , pointerContent, pointerAt, pointerScale] =
+                                await new Shell.Screenshot().screenshot_stage_to_content();
+                            if (pointerContent) {
+                                const pointerFile = `${this.folder}/window-pointer.png`;
+                                await writePng(pointerContent, 1, pointerFile);
+                                pointer = {
+                                    file: pointerFile,
+                                    x: pointerAt.x - monitor.x,
+                                    y: pointerAt.y - monitor.y,
+                                    scale: pointerScale,
+                                };
+                            }
+                        } catch (e) {
+                            pointerError = e.message;
+                        }
+                    }
+                    entry = {
+                        content: actor.paint_to_content(null),
+                        scale: actor.get_resource_scale(),
+                        origin: [buffer.x - monitor.x, buffer.y - monitor.y],
+                        pointer,
+                        pointerError,
+                    };
+                } else {
+                    entry = this._windows.get(message.id);
+                    if (!entry)
+                        throw new Error('Window is gone');
+                }
+                const file = `${this.folder}/window.png`;
+                await writePng(entry.content, entry.scale, file);
+                this._send({
+                    file,
+                    origin: entry.origin,
+                    scale: entry.scale,
+                    pointer: entry.pointer ?? null,
+                    pointer_error: entry.pointerError ?? null,
+                });
+            } catch (e) {
+                this._send({error: e.message});
+            }
             break;
         }
         case 'copy': {
@@ -343,6 +472,16 @@ export default class GnomeCaptExtension extends Extension {
     enable() {
         // Editors that were open when the screen locked are still there.
         this._runs ??= new Set();
+        // Start GPUI before Print is pressed, like Shell's already-built capture controls.
+        this.program = findProgram();
+        this._warmRun = null;
+        if (this.program) {
+            try {
+                this._warmRun = this._run(['capture']);
+            } catch (e) {
+                logError(e, 'gnome-capt: cannot prewarm');
+            }
+        }
         // Both the Print key and the quick settings button call this method.
         const original = Main.screenshotUI.open;
         Main.screenshotUI.open = async mode => {
@@ -373,14 +512,15 @@ export default class GnomeCaptExtension extends Extension {
         this._service = null;
         global.display.disconnectObject(this);
         for (const run of this._runs) {
-            // An overlay is of no use without the extension.
-            if (run.choosing)
+            // An overlay or an unused pre-started process is of no use without the extension.
+            if (run.choosing || run === this._warmRun)
                 run.kill();
             else
                 run.stop();
         }
         this._removeControls();
         this._runs = new Set([...this._runs].filter(run => run.annotating));
+        this._warmRun = null;
         this._starting = false;
     }
 
@@ -390,7 +530,17 @@ export default class GnomeCaptExtension extends Extension {
         this._starting = true;
         let run;
         try {
-            run = this._run(['capture']);
+            const program = findProgram();
+            const signature = programSignature(program);
+            if (this._warmRun &&
+                (this._warmRun.program !== program || this._warmRun.programSignature !== signature)) {
+                this._warmRun.discarded = true;
+                this._warmRun.kill();
+                this._warmRun = null;
+            }
+            this.program = program;
+            run = this._warmRun ?? this._run(['capture']);
+            this._warmRun = null;
             await run.sendDesktop(video, !!this._recording);
         } catch (e) {
             // The screen locked in the meantime.
@@ -412,8 +562,19 @@ export default class GnomeCaptExtension extends Extension {
 
     finished(run) {
         this._runs.delete(run);
+        const wasWarm = this._warmRun === run;
+        if (wasWarm)
+            this._warmRun = null;
         if (this._recording === run)
             this._removeControls();
+        // A broken pre-started process must not start an endless sequence of new ones.
+        if (this._service && !wasWarm && !run.discarded && !this._warmRun) {
+            try {
+                this._warmRun = this._run(['capture']);
+            } catch (e) {
+                logError(e, 'gnome-capt: cannot prewarm');
+            }
+        }
     }
 
     recordingStarted(run, rect) {
@@ -494,8 +655,12 @@ export default class GnomeCaptExtension extends Extension {
         const height = this._island.get_preferred_height(-1)[1];
         const {monitors, currentMonitor} = Main.layoutManager;
         const home = rect
-            ? monitors.find(m => rect[0] >= m.x && rect[0] < m.x + m.width &&
-                rect[1] >= m.y && rect[1] < m.y + m.height) ?? currentMonitor
+            ? monitors.find(m => {
+                const centerX = rect[0] + rect[2] / 2;
+                const centerY = rect[1] + rect[3] / 2;
+                return centerX >= m.x && centerX < m.x + m.width &&
+                    centerY >= m.y && centerY < m.y + m.height;
+            }) ?? currentMonitor
             : currentMonitor;
         const corners = [home, ...monitors.filter(m => m !== home)].flatMap(monitor => {
             const area = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
@@ -539,6 +704,8 @@ export default class GnomeCaptExtension extends Extension {
         ];
         if (kind === 'image')
             actions.push(['Annotate', () => this._run(['annotate', path])]);
+        else
+            actions.push(['Edit', () => this._run(['trim', path, kind])]);
         const title = kind === 'image' ? 'Screenshot saved' : 'Recording saved';
         this.notify(title, file.get_basename(), actions, view);
     }

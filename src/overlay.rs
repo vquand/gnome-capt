@@ -18,6 +18,8 @@ struct Pointer {
     x: f32,
     y: f32,
     scale: f32,
+    #[serde(default)]
+    file: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -26,6 +28,9 @@ struct Target {
     title: String,
     app: String,
     rect: [f32; 4],
+    /// Captured buffer rectangle, including client-side shadows.
+    #[serde(default)]
+    buffer: Option<[f32; 4]>,
 }
 
 /// What the extension sends once the desktop is frozen. Positions are logical
@@ -47,6 +52,12 @@ pub struct Desktop {
     /// Whether the extension can copy. An older one stays loaded until the next login.
     #[serde(default)]
     can_copy: bool,
+    /// The extension inhibits unredirect, so a transparent video overlay is safe.
+    #[serde(default)]
+    can_live_video: bool,
+    /// The extension supports fresh capture and live window snapshots.
+    #[serde(default)]
+    can_capture_now: bool,
     /// The other monitors, with a picture of each in `dir`.
     #[serde(default)]
     others: Vec<Other>,
@@ -113,7 +124,7 @@ struct Drag {
 impl Desktop {
     /// What is known without the extension: no windows and no pointer.
     pub fn plain(dir: PathBuf, monitor: [i32; 4], scale: f32) -> Self {
-        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, others: Vec::new(), lazy_screens: false }
+        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, can_live_video: false, can_capture_now: false, others: Vec::new(), lazy_screens: false }
     }
 }
 
@@ -138,8 +149,11 @@ struct Overlay {
     image: RgbaImage,
     picture: Arc<RenderImage>,
     pointer: Option<(RgbaImage, Arc<RenderImage>)>,
+    pointer_raw: Option<RgbaImage>,
     show_pointer: bool,
     mode: Mode,
+    image_live: bool,
+    audio_live: bool,
     pick: Pick,
     area: Bounds<Pixels>,
     drag: Option<Drag>,
@@ -185,7 +199,7 @@ struct ScreenItem {
 struct Loaded {
     desktop: Desktop,
     image: RgbaImage,
-    pointer: Option<RgbaImage>,
+    pointer: Option<(RgbaImage, RgbaImage)>,
     others: Vec<OtherScreen>,
 }
 
@@ -214,15 +228,34 @@ fn request_screen(file: String) -> Result<(RgbaImage, Arc<RenderImage>)> {
     Ok(screen_picture(open_image(&file)?))
 }
 
+fn capture_now(monitor: [i32; 4], pointer: bool, fallback_scale: f32) -> Result<(RgbaImage, f32, Option<Pointer>)> {
+    let _guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
+    emit(json!({"event": "capture", "monitor": monitor, "pointer": pointer}));
+    #[derive(Deserialize)]
+    struct Answer {
+        file: Option<PathBuf>,
+        error: Option<String>,
+        pointer: Option<Pointer>,
+        scale: Option<f32>,
+    }
+    let answer: Answer = serde_json::from_str(&read_line()?).context("cannot capture this screen")?;
+    if let Some(error) = answer.error {
+        anyhow::bail!("{error}");
+    }
+    let file = answer.file.context("the extension did not send a screenshot")?;
+    Ok((open_image(&file)?, answer.scale.unwrap_or(fallback_scale), answer.pointer))
+}
+
 fn load() -> Result<Loaded> {
     let desktop: Desktop = serde_json::from_str(&read_line()?).context("start this from the GNOME extension")?;
     let image = open_image(&desktop.dir.join("screen.png"))?;
     let pointer = match &desktop.pointer {
         Some(pointer) => {
-            let image = open_image(&desktop.dir.join("pointer.png"))?;
+            let raw = open_image(&desktop.dir.join("pointer.png"))?;
             let size = |length: u32| ((length as f32 * pointer.scale * desktop.scale).round() as u32).max(1);
-            let (width, height) = (size(image.width()), size(image.height()));
-            Some(image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle))
+            let (width, height) = (size(raw.width()), size(raw.height()));
+            let image = image::imageops::resize(&raw, width, height, image::imageops::FilterType::Triangle);
+            Some((image, raw))
         }
         None => None,
     };
@@ -290,6 +323,8 @@ fn open(loading: std::thread::JoinHandle<Result<Loaded>>) -> Result<()> {
             cx.update(|cx| {
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                    // Video mode leaves the desktop visible instead of painting its frozen picture.
+                    window_background: WindowBackgroundAppearance::Transparent,
                     ..window_options("Screen Capture", bounds.size, cx)
                 };
                 let opened = cx.open_window(options, move |window, cx| {
@@ -309,6 +344,13 @@ impl Overlay {
     fn new(loaded: Loaded, cx: &mut Context<Self>) -> Self {
         let Loaded { desktop, image, pointer, mut others } = loaded;
         let picture = to_gpui(image.clone());
+        let (pointer, pointer_raw) = match pointer {
+            Some((image, raw)) => {
+                let picture = to_gpui(image.clone());
+                (Some((image, picture)), Some(raw))
+            }
+            None => (None, None),
+        };
         let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
         let pending: Vec<_> = others
             .iter()
@@ -323,9 +365,12 @@ impl Overlay {
             focus: cx.focus_handle(),
             picture,
             image,
-            pointer: pointer.map(|image| (image.clone(), to_gpui(image))),
+            pointer,
+            pointer_raw,
             show_pointer: false,
             mode: if desktop.video && !desktop.recording { Mode::Video } else { Mode::Image },
+            image_live: false,
+            audio_live: false,
             pick: Pick::Area,
             area: Bounds::new(point(width / 4., height / 4.), size(width / 2., height / 2.)),
             drag: None,
@@ -477,8 +522,30 @@ impl Overlay {
         }
         self.mode = mode;
         self.menu = None;
-        if mode == Mode::Video && self.pick == Pick::Window {
-            self.pick = Pick::Area;
+        cx.notify();
+    }
+
+    fn can_live_preview(&self) -> bool {
+        self.desktop.can_live_video && match self.mode {
+            Mode::Image => self.desktop.can_capture_now,
+            Mode::Video => false,
+            Mode::Audio => true,
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.desktop.can_live_video && match self.mode {
+            Mode::Video => true,
+            Mode::Image => self.desktop.can_capture_now && self.image_live,
+            Mode::Audio => self.audio_live,
+        }
+    }
+
+    fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Image => self.image_live = live,
+            Mode::Audio => self.audio_live = live,
+            Mode::Video => {}
         }
         cx.notify();
     }
@@ -546,12 +613,23 @@ impl Overlay {
             "enter" => self.record(),
             "s" => self.pick = Pick::Area,
             "c" => self.pick = Pick::Screen(self.desktop.monitor),
-            "w" if self.mode == Mode::Image && !self.desktop.windows.is_empty() => self.pick = Pick::Window,
+            "w" if self.mode != Mode::Audio && !self.desktop.windows.is_empty() => self.pick = Pick::Window,
             "p" => self.show_pointer = !self.show_pointer,
             "v" => self.set_mode(self.mode.next(), cx),
             _ => return,
         }
         cx.notify();
+    }
+
+    fn load_pointer_image(&self, pointer: Option<&Pointer>, scale: f32) -> Option<RgbaImage> {
+        let pointer = pointer?;
+        let raw = match &pointer.file {
+            Some(file) => open_image(file).ok()?,
+            None => self.pointer_raw.clone()?,
+        };
+        let size = |length: u32| ((length as f32 * pointer.scale * scale).round() as u32).max(1);
+        let (width, height) = (size(raw.width()), size(raw.height()));
+        Some(image::imageops::resize(&raw, width, height, image::imageops::FilterType::Triangle))
     }
 
     fn take_picture(&mut self) -> Result<RgbaImage> {
@@ -562,38 +640,78 @@ impl Overlay {
             }
             anyhow::ensure!(other.picture.is_some(), "this screen is still loading");
         }
-        let scale = self.desktop.scale;
-        let pointer = self.pointer.as_ref().zip(self.desktop.pointer.as_ref()).filter(|_| self.show_pointer);
-        let with_pointer = |mut image: RgbaImage, origin: [f32; 2]| {
-            if let Some(((picture, _), at)) = pointer {
+        let live = self.live();
+        let show_pointer = self.show_pointer;
+        let draw_pointer = |image: &mut RgbaImage,
+                            origin: [f32; 2],
+                            at: Option<&Pointer>,
+                            pointer_image: Option<&RgbaImage>,
+                            scale: f32| {
+            if let (Some(pointer_image), Some(at)) = (pointer_image, at) {
                 let x = ((at.x - origin[0]) * scale).round() as i64;
                 let y = ((at.y - origin[1]) * scale).round() as i64;
-                image::imageops::overlay(&mut image, picture, x, y);
+                image::imageops::overlay(image, pointer_image, x, y);
             }
-            image
         };
         if self.pick == Pick::Window {
             let target = &self.desktop.windows[self.window.context("no window selected")?];
-            // The extension froze every window, including the covered parts.
             let line = {
                 let _guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
-                emit(json!({"event": "window", "id": target.id}));
+                emit(json!({"event": "window", "id": target.id, "live": live, "pointer": show_pointer}));
                 read_line()?
             };
             #[derive(Deserialize)]
             struct Answer {
-                file: PathBuf,
-                origin: [f32; 2],
+                file: Option<PathBuf>,
+                origin: Option<[f32; 2]>,
+                error: Option<String>,
+                pointer: Option<Pointer>,
+                pointer_error: Option<String>,
+                scale: Option<f32>,
             }
             let answer: Answer = serde_json::from_str(&line).context("cannot capture this window")?;
-            return Ok(with_pointer(open_image(&answer.file)?, answer.origin));
+            if let Some(error) = answer.error {
+                anyhow::bail!("{error}");
+            }
+            if let Some(error) = answer.pointer_error {
+                eprintln!("gnome-capt: could not capture pointer: {error}");
+            }
+            let file = answer.file.context("the extension did not send this window")?;
+            let origin = answer.origin.context("the extension did not send the window position")?;
+            let at = if live {
+                answer.pointer.as_ref()
+            } else {
+                answer.pointer.as_ref().or(self.desktop.pointer.as_ref())
+            };
+            let scale = answer.scale.unwrap_or(self.desktop.scale);
+            let pointer_image = show_pointer.then(|| self.load_pointer_image(at, scale)).flatten();
+            let mut image = open_image(&file)?;
+            draw_pointer(&mut image, origin, at, pointer_image.as_ref(), scale);
+            return Ok(image);
         }
-        if let Some((_, image, _)) = self.other_screen() {
+        if live && let Some(index) = self.other_index() {
+            let monitor = self.others[index].desktop.monitor;
+            let (mut image, scale, pointer) = capture_now(monitor, show_pointer, self.desktop.scale)?;
+            let pointer_image = show_pointer.then(|| self.load_pointer_image(pointer.as_ref(), scale)).flatten();
+            draw_pointer(&mut image, [0., 0.], pointer.as_ref(), pointer_image.as_ref(), scale);
+            return Ok(image);
+        }
+        if !live && let Some((_, image, _)) = self.other_screen() {
             return Ok(image.clone());
         }
         let area = self.selection().context("nothing selected")?;
-        let rect = [area.left(), area.top(), area.size.width, area.size.height].map(|v| f32::from(v) * scale);
-        Ok(draw::crop_image(&with_pointer(self.image.clone(), [0., 0.]), rect))
+        let rect = [area.left(), area.top(), area.size.width, area.size.height].map(f32::from);
+        if live {
+            let (mut image, scale, pointer) = capture_now(self.desktop.monitor, show_pointer, self.desktop.scale)?;
+            let pointer_image = show_pointer.then(|| self.load_pointer_image(pointer.as_ref(), scale)).flatten();
+            draw_pointer(&mut image, [0., 0.], pointer.as_ref(), pointer_image.as_ref(), scale);
+            return Ok(draw::crop_image(&image, rect.map(|value| value * scale)));
+        }
+        let scale = self.desktop.scale;
+        let mut image = self.image.clone();
+        let pointer_image = show_pointer.then(|| self.load_pointer_image(self.desktop.pointer.as_ref(), scale)).flatten();
+        draw_pointer(&mut image, [0., 0.], self.desktop.pointer.as_ref(), pointer_image.as_ref(), scale);
+        Ok(draw::crop_image(&image, rect.map(|value| value * scale)))
     }
 
     fn capture(&mut self, annotate: bool, window: &mut Window, _: &mut Context<Self>) {
@@ -655,29 +773,53 @@ impl Overlay {
     }
 
     fn record(&mut self) {
-        // An area on this monitor, or all of another one.
-        let source = match self.other_index() {
-            Some(index) => {
-                let desktop = &self.others[index].desktop;
-                let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
-                Some((desktop, Bounds::new(Point::default(), size(width, height))))
-            }
-            None => self.selection().map(|area| (&self.desktop, area)),
+        let video = if self.mode == Mode::Audio {
+            None
+        } else if self.pick == Pick::Window {
+            self.window.and_then(|index| self.desktop.windows.get(index)).map(|target| {
+                let [bx, by, bw, bh] = target.buffer.unwrap_or(target.rect);
+                let desktop = &self.desktop;
+                let scale = self
+                    .other_index()
+                    .and_then(|index| self.others[index].desktop.monitor_scale)
+                    .or(desktop.monitor_scale)
+                    .unwrap_or(desktop.scale);
+                let round = |value: f32| value.round() as i32;
+                let even = |length: i32| (length & !1).max(2);
+                let (w, h) = (even(round(bw)), even(round(bh)));
+                Area {
+                    rect: [desktop.monitor[0] + round(bx), desktop.monitor[1] + round(by), w, h],
+                    pixels: [w, h].map(|length| (length as f32 * scale).round() as u32),
+                    pointer: self.show_pointer,
+                    window: Some(target.id),
+                }
+            })
+        } else {
+            // An area on this monitor, or all of another one.
+            let source = match self.other_index() {
+                Some(index) => {
+                    let desktop = &self.others[index].desktop;
+                    let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
+                    Some((desktop, Bounds::new(Point::default(), size(width, height))))
+                }
+                None => self.selection().map(|area| (&self.desktop, area)),
+            };
+            source.map(|(desktop, area)| {
+                let [left, top, _, _] = desktop.monitor;
+                let round = |v: Pixels| f32::from(v).round() as i32;
+                let (x, y) = (round(area.left()), round(area.top()));
+                // Video needs even sizes. Cutting a pixel is sharper than scaling.
+                let even = |length: i32| (length & !1).max(2);
+                let scale = desktop.monitor_scale.unwrap_or(desktop.scale);
+                let (w, h) = (even(round(area.right()) - x), even(round(area.bottom()) - y));
+                Area {
+                    rect: [left + x, top + y, w, h],
+                    pixels: [w, h].map(|v| (v as f32 * scale).round() as u32),
+                    pointer: self.show_pointer,
+                    window: None,
+                }
+            })
         };
-        let video = source.map(|(desktop, area)| {
-            let [left, top, _, _] = desktop.monitor;
-            let round = |v: Pixels| f32::from(v).round() as i32;
-            let (x, y) = (round(area.left()), round(area.top()));
-            // Video needs even sizes. Cutting a pixel is sharper than scaling.
-            let even = |length: i32| (length & !1).max(2);
-            let scale = desktop.monitor_scale.unwrap_or(desktop.scale);
-            let (w, h) = (even(round(area.right()) - x), even(round(area.bottom()) - y));
-            Area {
-                rect: [left + x, top + y, w, h],
-                pixels: [w, h].map(|v| (v as f32 * scale).round() as u32),
-                pointer: self.show_pointer,
-            }
-        });
         let job = Job { video, sound: self.sound().clone() };
         become_command(&["record", &json!(job).to_string()]);
     }
@@ -938,6 +1080,33 @@ impl Overlay {
             }))
     }
 
+    fn live_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = match self.mode {
+            Mode::Image => self.image_live,
+            Mode::Audio => self.audio_live,
+            Mode::Video => false,
+        };
+        let tip = match (self.mode, active) {
+            (Mode::Audio, true) => "Live preview: desktop stays live",
+            (Mode::Audio, false) => "Live preview: desktop frozen on open",
+            (_, true) => "Live preview: capture on click",
+            (_, false) => "Live preview: frozen on open",
+        };
+        button("live-preview", active)
+            .size(px(32.))
+            .child(icon("live"))
+            .aria_label("Live preview")
+            .tooltip(move |_, cx| tip_view(tip, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = match this.mode {
+                    Mode::Image => !this.image_live,
+                    Mode::Audio => !this.audio_live,
+                    Mode::Video => false,
+                };
+                this.set_live(next, cx);
+            }))
+    }
+
     fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let modes = [
             (Mode::Image, "camera", "Screenshot"),
@@ -969,7 +1138,7 @@ impl Overlay {
                 row.child(
                     group()
                         .child(self.screen_picker(cx))
-                        .when(self.mode == Mode::Image && !self.desktop.windows.is_empty(), |group| {
+                        .when(self.mode != Mode::Audio && !self.desktop.windows.is_empty(), |group| {
                             group.child(self.window_picker(cx))
                         })
                         .child(icon_button("area", "Area", self.pick == Pick::Area).on_click(cx.listener(
@@ -1000,14 +1169,21 @@ impl Overlay {
                 div()
                     .flex()
                     .gap_1()
-                    .when(self.mode == Mode::Video || self.mode == Mode::Image && self.pointer.is_some(), |row| {
-                        row.child(icon_button("pointer", "Show pointer", self.show_pointer).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.show_pointer = !this.show_pointer;
-                                cx.notify();
-                            },
-                        )))
-                    })
+                    .when(
+                        self.mode == Mode::Video ||
+                        self.mode == Mode::Image &&
+                            (self.pointer.is_some() ||
+                                (self.image_live && self.desktop.can_capture_now)),
+                        |row| {
+                            row.child(icon_button("pointer", "Show pointer", self.show_pointer).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.show_pointer = !this.show_pointer;
+                                    cx.notify();
+                                },
+                            )))
+                        },
+                    )
+                    .when(self.can_live_preview(), |row| row.child(self.live_picker(cx)))
                     .child(self.place_picker(cx))
                     .child(
                         icon_button("settings", "Settings", false).on_click(|_, _, _| become_command(&["settings"])),
@@ -1041,11 +1217,15 @@ impl Overlay {
             }
             return;
         }
-        let _ = window.paint_image(bounds, bounds, Corners::default(), self.picture.clone(), 0, false);
-        if let (true, Some((image, picture)), Some(at)) = (self.show_pointer, &self.pointer, &self.desktop.pointer) {
-            let size = size(px(image.width() as f32), px(image.height() as f32)).map(|v| v / self.desktop.scale);
-            let place = Bounds::new(bounds.origin + point(px(at.x), px(at.y)), size);
-            let _ = window.paint_image(place, place, Corners::default(), picture.clone(), 0, false);
+        if !self.live() {
+            let _ = window.paint_image(bounds, bounds, Corners::default(), self.picture.clone(), 0, false);
+            if let (true, Some((image, picture)), Some(at)) =
+                (self.show_pointer, &self.pointer, &self.desktop.pointer)
+            {
+                let size = size(px(image.width() as f32), px(image.height() as f32)).map(|v| v / self.desktop.scale);
+                let place = Bounds::new(bounds.origin + point(px(at.x), px(at.y)), size);
+                let _ = window.paint_image(place, place, Corners::default(), picture.clone(), 0, false);
+            }
         }
         let Some(selection) = self.selection() else {
             window.paint_quad(fill(bounds, rgba(0x000000b0)));
@@ -1229,15 +1409,26 @@ mod tests {
         )
         .unwrap();
         assert!(!old.lazy_screens);
+        assert!(!old.can_live_video);
+        assert!(!old.can_capture_now);
 
         let new: Desktop = serde_json::from_str(
             r#"{"dir":"capture","monitor":[0,0,100,100],"scale":1,"pointer":null,
-                "windows":[],"video":false,"recording":false,"can_copy":true,"lazy_screens":true,
+                "windows":[],"video":false,"recording":false,"can_copy":true,"can_live_video":true,"can_capture_now":true,"lazy_screens":true,
                 "others":[{"monitor":[100,0,100,100],"monitor_scale":1,"file":"screen-1.png"}]}"#,
         )
         .unwrap();
         assert!(new.lazy_screens);
+        assert!(new.can_live_video);
+        assert!(new.can_capture_now);
         assert_eq!(new.others.len(), 1);
+
+        let target: super::Target = serde_json::from_str(
+            r#"{"id":1,"title":"Window","app":"App","rect":[1,2,3,4],
+                "buffer":[-5,-6,13,14]}"#,
+        )
+        .unwrap();
+        assert_eq!(target.buffer, Some([-5., -6., 13., 14.]));
     }
 
     fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {

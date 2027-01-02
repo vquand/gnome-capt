@@ -8,7 +8,7 @@ Written in Rust with GPUI.
 
 ![Capture overlay with area selection and the bottom toolbar](docs/screenshots/capture.webp)
 
-*Pick an area, a screen or a window. Drag any edge or corner to resize the area. Capture saves it, Capture and annotate opens the editor, and Ctrl+C copies it.*
+*Pick an area, a screen or a window. Drag any edge or corner to resize the area. Capture saves it, Capture and annotate opens the editor, and Ctrl+C copies it. The live preview button keeps the screen updating and takes the picture when you click Capture.*
 
 ![Annotation editor showing the tools, colour controls and an annotated screenshot](docs/screenshots/annotate.webp)
 
@@ -18,7 +18,7 @@ Written in Rust with GPUI.
 
 ![Video recording overlay with area selection and recording controls](docs/screenshots/video.webp)
 
-*Record the screen or an area with no sound, system sound, or the sound of one app. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.*
+*Record the screen, an area or a window with no sound, system sound, or the sound of one app. Choosing an area shows the live desktop. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.*
 
 - **Fast encoding**: mp4 and mkv use the NVIDIA encoder when there is one with memory to spare, otherwise the CPU. webm always uses the CPU.
 
@@ -26,7 +26,9 @@ Written in Rust with GPUI.
 
 ![Audio recording overlay with sound source and record controls](docs/screenshots/audio.webp)
 
-*Record sound only, from the system or one app.*
+*Record sound only, from the system or one app. The live preview button keeps the desktop visible while you choose the source.*
+
+- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. Select a range on the timeline to cut the beginning, end, or middle, replay the original or edited version, then save. Cuts use ffmpeg trim filters and concat so video and audio boundaries are exact; video is re-encoded at high quality, and FLAC/WAV stay lossless.
 
 ## Settings
 
@@ -38,7 +40,7 @@ Written in Rust with GPUI.
 
 ## Install
 
-Needs GNOME 51 on Wayland, Rust, PipeWire with `pipewire-pulse`, and GStreamer with its base, good, bad, ugly, libav and PipeWire plugins. The installer checks for `gst-launch-1.0`, `pactl`, `pw-dump` and `pw-link`.
+Needs GNOME 51 on Wayland, Rust, PipeWire with `pipewire-pulse`, GStreamer with its base, good, bad, ugly, libav and PipeWire plugins, and ffmpeg for trimming recordings. The installer checks for `gst-launch-1.0`, `gst-play-1.0`, `pactl`, `pw-dump`, `pw-link`, `ffmpeg` and `ffprobe`.
 
 ```sh
 ./install.sh
@@ -68,7 +70,9 @@ To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
 | V | Switch between screenshot, video recording and audio recording |
 | P | Show the pointer |
 | Esc | Cancel |
-| Ctrl+Z, Ctrl+Shift+Z, Ctrl+S | Undo, redo, save (editor) |
+| Ctrl+Z, Ctrl+S | Undo, save (editor or trim) |
+| Ctrl+Shift+Z | Redo (editor) |
+| Space, Backspace | Play edited recording, cut selected range (trim) |
 | Enter, Esc | Edit selected text, finish text or deselect (editor, hand tool) |
 
 The Print key does nothing while the capture screen or the editor is open.

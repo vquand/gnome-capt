@@ -37,6 +37,7 @@ const ICONS: &[(&str, &str)] = &[
     ("camera", "<path d='M2 5h3l1-2h4l1 2h3v8H2z'/><circle cx='8' cy='8.7' r='2.3'/>"),
     ("folder", "<path d='M1.5 4.5a1 1 0 0 1 1-1h3l1.2 1.5h6.8a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z'/>"),
     ("video", "<rect x='1.5' y='4' width='9' height='8' rx='1.5'/><path d='M10.5 7l4-2v6l-4-2'/>"),
+    ("live", "<circle cx='8' cy='8' r='1.5'/><path d='M5.2 5.2a4 4 0 0 0 0 5.6M10.8 5.2a4 4 0 0 1 0 5.6M3 3a7 7 0 0 0 0 10M13 3a7 7 0 0 1 0 10'/>"),
     ("sound", "<path d='M2 6v4h2.5L8 13V3L4.5 6zM10.5 6a3 3 0 0 1 0 4M12.5 4a6 6 0 0 1 0 8'/>"),
     ("wave", "<path d='M2 7v2M5 4.5v7M8 2v12M11 5v6M14 7v2'/>"),
     ("mute", "<path d='M2 6v4h2.5L8 13V3L4.5 6zM11 6l3.5 4M14.5 6L11 10'/>"),
