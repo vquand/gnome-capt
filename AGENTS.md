@@ -33,7 +33,7 @@ The shell uses the old extension until login but the new program at once. New pr
 
 - The extension pre-starts one process for the next capture (`gnome-capt capture`) with `GNOME_CAPT_EXTENSION=1`. Without that variable the program works on its own.
 - Both sides send one JSON object per line over the program's stdin and stdout. Print nothing else to stdout; use stderr for logs.
-- The extension first sends the desktop (`Desktop` in `overlay.rs`). The program sends `event` messages: `window`, `screen`, `copy`, `annotating`, `recording`, `saved`, `failed`. Only `window`, `screen` and `copy` get an answer. The extension announces `lazy_screens` before the program asks for another monitor's picture with `screen`.
+- The extension first sends the desktop (`Desktop` in `overlay.rs`). The program sends `event` messages: `window`, `screen`, `capture`, `copy`, `annotating`, `recording`, `saved`, `failed`. Only `window`, `screen`, `capture` and `copy` get an answer. Capabilities such as `lazy_screens`, `can_live_video` and `can_capture_now` gate new requests.
 - The extension shows the frozen stage dimmed as soon as it is captured, then lets the overlay window replace that preview. The overlay is transparent in video mode so the live desktop shows through.
 - End of file on stdin means: stop recording.
 - `become_command` replaces the process to reach the editor, recorder or settings, keeping its pid and pipes. Without copy support, the editor starts with `--no-copy` so it never sends an unanswered `copy` message.

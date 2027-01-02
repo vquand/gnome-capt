@@ -90,3 +90,17 @@ These failures already happened and looked like unrelated bugs at first.
   verify transparency/scanout on the real display.
 - **Trigger:** claiming a transparent-window fix from `Shell.Screenshot` or
   ScreenCast readback alone.
+
+## Live screenshot and audio preview need fresh capture
+
+- The screenshot/audio live toggle is not just a visual change: in Image mode a
+  live capture must request a new frame at click time (`capture` event), and a
+  live window capture must recapture the window actor. Audio live mode only
+  needs the transparent desktop background.
+- The extension announces `can_capture_now`; Image live preview requires both
+  `can_live_video` and `can_capture_now`. Audio live preview requires
+  `can_live_video`. Old extensions keep the frozen overlay and hide the toggle.
+- Hide the overlay window actor only around `screenshot_stage_to_content`,
+  then restore it before writing the PNG. Leaving it visible puts the panel and
+  selection in the saved screenshot; leaving it hidden flashes the overlay away
+  for the whole encode.

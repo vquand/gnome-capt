@@ -102,6 +102,9 @@ class Run {
         this._finished = false;
         this._overlayLock = false;
         this.discarded = false;
+        this._window = null;
+        this._monitor = null;
+        this._pointerScale = null;
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE,
         });
@@ -133,6 +136,7 @@ class Run {
         this.holdUnredirect();
         const monitor = Main.layoutManager.currentMonitor;
         this.monitorIndex = monitor.index;
+        this._monitor = monitor;
         this.folder = GLib.build_filenamev(
             [GLib.get_user_runtime_dir(), 'gnome-capt', GLib.uuid_string_random()]);
         if (GLib.mkdir_with_parents(this.folder, 0o700) !== 0)
@@ -189,13 +193,16 @@ class Run {
         if (pointerContent) {
             writing.push(writePng(pointerContent, 1, `${this.folder}/pointer.png`));
             pointer = {x: pointerAt.x - monitor.x, y: pointerAt.y - monitor.y, scale: pointerScale};
+            this._pointerScale = pointerScale;
+        } else {
+            this._pointerScale = null;
         }
         await Promise.all(writing);
         this._send({
             dir: this.folder,
             monitor: [monitor.x, monitor.y, monitor.width, monitor.height],
             monitor_scale: global.display.get_monitor_scale(monitor.index),
-            scale, pointer, windows, video, recording, can_copy: true, can_live_video: true, lazy_screens: true,
+            scale, pointer, windows, video, recording, can_copy: true, can_live_video: true, can_capture_now: true, lazy_screens: true,
             others: others.map(({source, ...other}) => other),
         });
     }
@@ -260,6 +267,7 @@ class Run {
         // Only the first window of a capture is the overlay.
         if (this.monitorIndex !== undefined && !this._placed) {
             this._placed = true;
+            this._window = window;
             const actorOf = () => window.get_compositor_private();
             const skipEffect = () => {
                 const actor = actorOf();
@@ -306,6 +314,7 @@ class Run {
                 this._windows.clear();
                 this._screens.clear();
                 this._stage = null;
+                this._window = null;
             });
         } else {
             onceShown(window, () => window.activate(global.get_current_time()));
@@ -314,6 +323,13 @@ class Run {
 
     _send(message) {
         this._stdin.write_all(`${JSON.stringify(message)}\n`, null);
+    }
+
+    _pointerInfo(monitor) {
+        if (this._pointerScale === null)
+            return null;
+        const [x, y] = global.get_pointer();
+        return {x: x - monitor[0], y: y - monitor[1], scale: this._pointerScale};
     }
 
     _readLine() {
@@ -337,6 +353,32 @@ class Run {
 
     async _handle(message) {
         switch (message.event) {
+        case 'capture': {
+            try {
+                const actor = this._window?.get_compositor_private();
+                const hidden = actor?.visible;
+                if (hidden)
+                    actor.hide();
+                let shot;
+                try {
+                    shot = await new Shell.Screenshot().screenshot_stage_to_content();
+                } finally {
+                    if (hidden && this._window?.get_compositor_private())
+                        actor.show();
+                }
+                if (this.killed || this._finished)
+                    return;
+                const [content, scale] = shot;
+                const [x, y, width, height] = message.monitor;
+                const file = `${this.folder}/fresh.png`;
+                await writePng(content, scale, file,
+                    x * scale, y * scale, width * scale, height * scale);
+                this._send({file, pointer: this._pointerInfo(message.monitor)});
+            } catch (e) {
+                this._send({error: e.message});
+            }
+            break;
+        }
         case 'screen': {
             try {
                 const source = this._screens.get(message.file);
@@ -353,10 +395,32 @@ class Run {
             break;
         }
         case 'window': {
-            const {content, scale, origin} = this._windows.get(message.id);
-            const file = `${this.folder}/window.png`;
-            await writePng(content, scale, file);
-            this._send({file, origin});
+            try {
+                let entry;
+                if (message.live) {
+                    const actor = global.get_window_actors()
+                        .find(candidate => candidate.metaWindow.get_id() === message.id);
+                    if (!actor)
+                        throw new Error('Window is gone');
+                    const buffer = actor.metaWindow.get_buffer_rect();
+                    const monitor = this._monitor;
+                    entry = {
+                        content: actor.paint_to_content(null),
+                        scale: actor.get_resource_scale(),
+                        origin: [buffer.x - monitor.x, buffer.y - monitor.y],
+                        pointer: this._pointerInfo(monitor),
+                    };
+                } else {
+                    entry = this._windows.get(message.id);
+                    if (!entry)
+                        throw new Error('Window is gone');
+                }
+                const file = `${this.folder}/window.png`;
+                await writePng(entry.content, entry.scale, file);
+                this._send({file, origin: entry.origin, pointer: entry.pointer ?? null});
+            } catch (e) {
+                this._send({error: e.message});
+            }
             break;
         }
         case 'copy': {

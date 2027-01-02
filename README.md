@@ -8,7 +8,7 @@ Written in Rust with GPUI.
 
 ![Capture overlay with area selection and the bottom toolbar](docs/screenshots/capture.webp)
 
-*Pick an area, a screen or a window. Drag any edge or corner to resize the area. Capture saves it, Capture and annotate opens the editor, and Ctrl+C copies it.*
+*Pick an area, a screen or a window. Drag any edge or corner to resize the area. Capture saves it, Capture and annotate opens the editor, and Ctrl+C copies it. The live preview button keeps the screen updating and takes the picture when you click Capture.*
 
 ![Annotation editor showing the tools, colour controls and an annotated screenshot](docs/screenshots/annotate.webp)
 
@@ -26,7 +26,7 @@ Written in Rust with GPUI.
 
 ![Audio recording overlay with sound source and record controls](docs/screenshots/audio.webp)
 
-*Record sound only, from the system or one app.*
+*Record sound only, from the system or one app. The live preview button keeps the desktop visible while you choose the source.*
 
 ## Settings
 

@@ -53,6 +53,9 @@ pub struct Desktop {
     /// The extension inhibits unredirect, so a transparent video overlay is safe.
     #[serde(default)]
     can_live_video: bool,
+    /// The extension supports fresh capture and live window snapshots.
+    #[serde(default)]
+    can_capture_now: bool,
     /// The other monitors, with a picture of each in `dir`.
     #[serde(default)]
     others: Vec<Other>,
@@ -119,7 +122,7 @@ struct Drag {
 impl Desktop {
     /// What is known without the extension: no windows and no pointer.
     pub fn plain(dir: PathBuf, monitor: [i32; 4], scale: f32) -> Self {
-        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, can_live_video: false, others: Vec::new(), lazy_screens: false }
+        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, can_live_video: false, can_capture_now: false, others: Vec::new(), lazy_screens: false }
     }
 }
 
@@ -146,6 +149,8 @@ struct Overlay {
     pointer: Option<(RgbaImage, Arc<RenderImage>)>,
     show_pointer: bool,
     mode: Mode,
+    image_live: bool,
+    audio_live: bool,
     pick: Pick,
     area: Bounds<Pixels>,
     drag: Option<Drag>,
@@ -218,6 +223,23 @@ fn request_screen(file: String) -> Result<(RgbaImage, Arc<RenderImage>)> {
     let file = answer.file.context("the extension did not send this screen")?;
     drop(guard);
     Ok(screen_picture(open_image(&file)?))
+}
+
+fn capture_now(monitor: [i32; 4]) -> Result<(RgbaImage, Option<Pointer>)> {
+    let _guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
+    emit(json!({"event": "capture", "monitor": monitor}));
+    #[derive(Deserialize)]
+    struct Answer {
+        file: Option<PathBuf>,
+        error: Option<String>,
+        pointer: Option<Pointer>,
+    }
+    let answer: Answer = serde_json::from_str(&read_line()?).context("cannot capture this screen")?;
+    if let Some(error) = answer.error {
+        anyhow::bail!("{error}");
+    }
+    let file = answer.file.context("the extension did not send a screenshot")?;
+    Ok((open_image(&file)?, answer.pointer))
 }
 
 fn load() -> Result<Loaded> {
@@ -334,6 +356,8 @@ impl Overlay {
             pointer: pointer.map(|image| (image.clone(), to_gpui(image))),
             show_pointer: false,
             mode: if desktop.video && !desktop.recording { Mode::Video } else { Mode::Image },
+            image_live: false,
+            audio_live: false,
             pick: Pick::Area,
             area: Bounds::new(point(width / 4., height / 4.), size(width / 2., height / 2.)),
             drag: None,
@@ -488,6 +512,31 @@ impl Overlay {
         cx.notify();
     }
 
+    fn can_live_preview(&self) -> bool {
+        self.desktop.can_live_video && match self.mode {
+            Mode::Image => self.desktop.can_capture_now,
+            Mode::Video => false,
+            Mode::Audio => true,
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.desktop.can_live_video && match self.mode {
+            Mode::Video => true,
+            Mode::Image => self.desktop.can_capture_now && self.image_live,
+            Mode::Audio => self.audio_live,
+        }
+    }
+
+    fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Image => self.image_live = live,
+            Mode::Audio => self.audio_live = live,
+            Mode::Video => {}
+        }
+        cx.notify();
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         if self.mode != Mode::Audio && self.pick == Pick::Area {
@@ -567,10 +616,11 @@ impl Overlay {
             }
             anyhow::ensure!(other.picture.is_some(), "this screen is still loading");
         }
+        let live = self.live();
         let scale = self.desktop.scale;
-        let pointer = self.pointer.as_ref().zip(self.desktop.pointer.as_ref()).filter(|_| self.show_pointer);
-        let with_pointer = |mut image: RgbaImage, origin: [f32; 2]| {
-            if let Some(((picture, _), at)) = pointer {
+        let pointer = self.pointer.as_ref().filter(|_| self.show_pointer);
+        let with_pointer = |mut image: RgbaImage, origin: [f32; 2], at: Option<&Pointer>| {
+            if let (Some((picture, _)), Some(at)) = (pointer, at) {
                 let x = ((at.x - origin[0]) * scale).round() as i64;
                 let y = ((at.y - origin[1]) * scale).round() as i64;
                 image::imageops::overlay(&mut image, picture, x, y);
@@ -579,26 +629,43 @@ impl Overlay {
         };
         if self.pick == Pick::Window {
             let target = &self.desktop.windows[self.window.context("no window selected")?];
-            // The extension froze every window, including the covered parts.
             let line = {
                 let _guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
-                emit(json!({"event": "window", "id": target.id}));
+                emit(json!({"event": "window", "id": target.id, "live": live}));
                 read_line()?
             };
             #[derive(Deserialize)]
             struct Answer {
-                file: PathBuf,
-                origin: [f32; 2],
+                file: Option<PathBuf>,
+                origin: Option<[f32; 2]>,
+                error: Option<String>,
+                pointer: Option<Pointer>,
             }
             let answer: Answer = serde_json::from_str(&line).context("cannot capture this window")?;
-            return Ok(with_pointer(open_image(&answer.file)?, answer.origin));
+            if let Some(error) = answer.error {
+                anyhow::bail!("{error}");
+            }
+            let file = answer.file.context("the extension did not send this window")?;
+            let origin = answer.origin.context("the extension did not send the window position")?;
+            let at = answer.pointer.as_ref().or(self.desktop.pointer.as_ref());
+            return Ok(with_pointer(open_image(&file)?, origin, at));
         }
-        if let Some((_, image, _)) = self.other_screen() {
+        if live && let Some(index) = self.other_index() {
+            let monitor = self.others[index].desktop.monitor;
+            let (image, pointer) = capture_now(monitor)?;
+            return Ok(with_pointer(image, [0., 0.], pointer.as_ref()));
+        }
+        if !live && let Some((_, image, _)) = self.other_screen() {
             return Ok(image.clone());
         }
         let area = self.selection().context("nothing selected")?;
         let rect = [area.left(), area.top(), area.size.width, area.size.height].map(|v| f32::from(v) * scale);
-        Ok(draw::crop_image(&with_pointer(self.image.clone(), [0., 0.]), rect))
+        if live {
+            let (image, pointer) = capture_now(self.desktop.monitor)?;
+            let at = pointer.as_ref().or(self.desktop.pointer.as_ref());
+            return Ok(draw::crop_image(&with_pointer(image, [0., 0.], at), rect));
+        }
+        Ok(draw::crop_image(&with_pointer(self.image.clone(), [0., 0.], self.desktop.pointer.as_ref()), rect))
     }
 
     fn capture(&mut self, annotate: bool, window: &mut Window, _: &mut Context<Self>) {
@@ -967,6 +1034,32 @@ impl Overlay {
             }))
     }
 
+    fn live_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = match self.mode {
+            Mode::Image => self.image_live,
+            Mode::Audio => self.audio_live,
+            Mode::Video => false,
+        };
+        let tip = if active {
+            "Live preview: capture on click"
+        } else {
+            "Live preview: frozen on open"
+        };
+        button("live-preview", active)
+            .size(px(32.))
+            .child(icon("live"))
+            .aria_label("Live preview")
+            .tooltip(move |_, cx| tip_view(tip, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = match this.mode {
+                    Mode::Image => !this.image_live,
+                    Mode::Audio => !this.audio_live,
+                    Mode::Video => false,
+                };
+                this.set_live(next, cx);
+            }))
+    }
+
     fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let modes = [
             (Mode::Image, "camera", "Screenshot"),
@@ -1037,6 +1130,7 @@ impl Overlay {
                             },
                         )))
                     })
+                    .when(self.can_live_preview(), |row| row.child(self.live_picker(cx)))
                     .child(self.place_picker(cx))
                     .child(
                         icon_button("settings", "Settings", false).on_click(|_, _, _| become_command(&["settings"])),
@@ -1070,7 +1164,7 @@ impl Overlay {
             }
             return;
         }
-        if self.mode != Mode::Video || !self.desktop.can_live_video {
+        if !self.live() {
             let _ = window.paint_image(bounds, bounds, Corners::default(), self.picture.clone(), 0, false);
             if let (true, Some((image, picture)), Some(at)) =
                 (self.show_pointer, &self.pointer, &self.desktop.pointer)
@@ -1263,15 +1357,17 @@ mod tests {
         .unwrap();
         assert!(!old.lazy_screens);
         assert!(!old.can_live_video);
+        assert!(!old.can_capture_now);
 
         let new: Desktop = serde_json::from_str(
             r#"{"dir":"capture","monitor":[0,0,100,100],"scale":1,"pointer":null,
-                "windows":[],"video":false,"recording":false,"can_copy":true,"can_live_video":true,"lazy_screens":true,
+                "windows":[],"video":false,"recording":false,"can_copy":true,"can_live_video":true,"can_capture_now":true,"lazy_screens":true,
                 "others":[{"monitor":[100,0,100,100],"monitor_scale":1,"file":"screen-1.png"}]}"#,
         )
         .unwrap();
         assert!(new.lazy_screens);
         assert!(new.can_live_video);
+        assert!(new.can_capture_now);
         assert_eq!(new.others.len(), 1);
 
         let target: super::Target = serde_json::from_str(
