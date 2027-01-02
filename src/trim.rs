@@ -5,13 +5,16 @@ use crate::ui::*;
 use crate::{emit, emit_saved, has_extension};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{prelude::*, *};
-use serde_json::json;
+use serde_json::{Value, json};
 use image::RgbaImage;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -55,7 +58,16 @@ struct PartDrag {
     part: Part,
 }
 
+#[derive(Clone, Copy)]
+struct HandleDrag {
+    handle: Handle,
+    start_x: f32,
+    offset: f64,
+    moved: bool,
+}
+
 const PART_MIN: f64 = Segment::MIN * 2.;
+const DRAG_THRESHOLD: f32 = 2.;
 
 const REMOVED: u32 = 0x3b3237;
 const REMOVED_SELECTED: u32 = 0x60404a;
@@ -116,6 +128,35 @@ fn cut_range(segments: &[Segment], from: f64, to: f64) -> Vec<Segment> {
 
 fn is_full(segments: &[Segment], duration: f64) -> bool {
     segments.len() == 1 && (segments[0].start - 0.).abs() < 1e-4 && (segments[0].end - duration).abs() < 1e-4
+}
+
+fn is_modified(segments: &[Segment], duration: f64, muted: bool) -> bool {
+    muted || !is_full(segments, duration)
+}
+
+fn drag_exceeded(start_x: f32, x: f32) -> bool {
+    (x - start_x).abs() > DRAG_THRESHOLD
+}
+
+fn nearest_handle(pointer: f32, handles: &[(Handle, f32)]) -> Option<Handle> {
+    let mut best: Option<(f32, Handle)> = None;
+    for (index, &(handle, x)) in handles.iter().enumerate() {
+        let mut radius = 11f32;
+        for (other, &(_, other_x)) in handles.iter().enumerate() {
+            if other == index {
+                continue;
+            }
+            let gap = (other_x - x).abs();
+            if gap > 0.5 {
+                radius = radius.min((gap / 2. - 1.).max(0.));
+            }
+        }
+        let distance = (pointer - x).abs();
+        if distance <= radius && best.is_none_or(|(best, _)| distance < best) {
+            best = Some((distance, handle));
+        }
+    }
+    best.map(|(_, handle)| handle)
 }
 
 fn edited_duration(segments: &[Segment]) -> f64 {
@@ -288,7 +329,10 @@ fn move_part(origin: &[Part], duration: f64, index: usize, delta: f64) -> Vec<Se
 
 fn probe_streams(file: &Path) -> Result<(bool, bool)> {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "default=nw=1:nk=1"])
+        .args([
+            "-v", "error", "-show_entries", "stream=codec_type:stream_disposition=attached_pic",
+            "-of", "json",
+        ])
         .arg(file)
         .output()
         .context("cannot run ffprobe")?;
@@ -297,12 +341,14 @@ fn probe_streams(file: &Path) -> Result<(bool, bool)> {
         "cannot read recording: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    let text = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_slice(&output.stdout).context("cannot read recording streams")?;
+    let streams = value["streams"].as_array().context("recording has no streams")?;
     let mut video = false;
     let mut audio = false;
-    for line in text.lines() {
-        match line.trim() {
-            "video" => video = true,
+    for stream in streams {
+        let attached = stream["disposition"]["attached_pic"].as_i64().unwrap_or(0) != 0;
+        match stream["codec_type"].as_str().unwrap_or_default() {
+            "video" if !attached => video = true,
             "audio" => audio = true,
             _ => {}
         }
@@ -317,8 +363,8 @@ const PREVIEW_MAX_HEIGHT: u32 = 360;
 fn probe_video_size(file: &Path) -> Result<[u32; 2]> {
     let output = Command::new("ffprobe")
         .args([
-            "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
-            "-of", "csv=s=x:p=0",
+            "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "json",
         ])
         .arg(file)
         .output()
@@ -328,10 +374,27 @@ fn probe_video_size(file: &Path) -> Result<[u32; 2]> {
         "cannot read recording: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next().unwrap_or("").trim();
-    let (width, height) = line.split_once('x').context("video has no size")?;
-    let size = [width.parse()?, height.parse()?];
+    let value: Value = serde_json::from_slice(&output.stdout).context("cannot read video size")?;
+    let stream = value["streams"].get(0).context("video has no stream")?;
+    let width = stream["width"].as_u64().context("video has no width")? as u32;
+    let height = stream["height"].as_u64().context("video has no height")? as u32;
+    let rotation = stream["side_data_list"]
+        .as_array()
+        .and_then(|list| {
+            list.iter().find_map(|side| {
+                side["rotation"]
+                    .as_f64()
+                    .or_else(|| side["rotation"].as_i64().map(|value| value as f64))
+            })
+        })
+        .or_else(|| {
+            let tag = &stream["tags"]["rotate"];
+            tag.as_f64()
+                .or_else(|| tag.as_str().and_then(|value| value.parse().ok()))
+        })
+        .unwrap_or(0.);
+    let rotated = ((rotation / 90.).round() as i64).rem_euclid(2) == 1;
+    let size = if rotated { [height, width] } else { [width, height] };
     ensure!(size[0] > 0 && size[1] > 0, "video has no size");
     Ok(size)
 }
@@ -345,6 +408,29 @@ fn preview_size([width, height]: [u32; 2]) -> [u32; 2] {
         even((width as f32 * scale).round() as u32),
         even((height as f32 * scale).round() as u32),
     ]
+}
+
+fn playback_link_in(base: &Path, path: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(base).with_context(|| format!("cannot create {}", base.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty() && ext.chars().all(|character| character.is_ascii_alphanumeric()))
+        .unwrap_or("media");
+    let link = base.join(format!("trim-play-{}.{ext}", std::process::id()));
+    match std::fs::remove_file(&link) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("cannot replace {}", link.display())),
+    }
+    let target = std::fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
+    std::os::unix::fs::symlink(&target, &link)
+        .with_context(|| format!("cannot link {}", link.display()))?;
+    Ok(link)
+}
+
+fn playback_link(path: &Path) -> Result<PathBuf> {
+    playback_link_in(&runtime_dir()?, path)
 }
 
 fn playback_args(path: &Path, size: Option<[u32; 2]>, has_audio: bool) -> Vec<String> {
@@ -469,19 +555,18 @@ impl Drop for WorkDir {
     }
 }
 
-fn work_dir() -> Result<WorkDir> {
-    let base = runtime_dir()?;
-    std::fs::create_dir_all(&base).with_context(|| format!("cannot create {}", base.display()))?;
+fn work_dir(output: &Path) -> Result<WorkDir> {
+    let base = output.parent().context("output has no folder")?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     for attempt in 0..100 {
         let path = base.join(format!(
-            "trim-work-{}-{stamp}-{attempt}",
+            ".gnome-capt-trim-{}-{stamp}-{attempt}",
             std::process::id()
         ));
-        match std::fs::create_dir(&path) {
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => return Ok(WorkDir(path)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -496,7 +581,12 @@ fn concat_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-fn keyframe_times(file: &Path) -> Result<Vec<f64>> {
+struct VideoTiming {
+    keyframes: Vec<f64>,
+    frames: Vec<f64>,
+}
+
+fn video_timing(file: &Path) -> Result<VideoTiming> {
     let output = Command::new("ffprobe")
         .args([
             "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags",
@@ -510,22 +600,63 @@ fn keyframe_times(file: &Path) -> Result<Vec<f64>> {
         "cannot read video keyframes: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    let mut times = Vec::new();
+    let mut keyframes = Vec::new();
+    let mut frames = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let mut fields = line.trim().split(',');
         let time = fields.next().and_then(|value| value.parse::<f64>().ok());
         let flags = fields.next().unwrap_or("");
-        if flags.contains('K')
-            && let Some(time) = time
+        if let Some(time) = time
             && time.is_finite()
             && time >= -KEY_TOLERANCE
         {
-            times.push(time.max(0.));
+            let time = time.max(0.);
+            frames.push(time);
+            if flags.contains('K') {
+                keyframes.push(time);
+            }
         }
     }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    times.dedup_by(|a, b| (*a - *b).abs() <= KEY_TOLERANCE);
-    Ok(times)
+    let sort = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    };
+    sort(&mut frames);
+    sort(&mut keyframes);
+    keyframes.dedup_by(|a, b| (*a - *b).abs() <= KEY_TOLERANCE);
+    Ok(VideoTiming { keyframes, frames })
+}
+
+fn frame_count_between(frames: &[f64], start: f64, end: f64) -> usize {
+    frames
+        .iter()
+        .filter(|&&time| time >= start - KEY_TOLERANCE && time < end - KEY_TOLERANCE)
+        .count()
+}
+
+fn smart_copy_supported(source: &Path, format: &str) -> Result<bool> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=codec_name,profile,pix_fmt", "-of", "json",
+        ])
+        .arg(source)
+        .output()
+        .context("cannot run ffprobe")?;
+    ensure!(
+        output.status.success(),
+        "cannot read video codec: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).context("cannot read video codec")?;
+    let stream = value["streams"].get(0).context("video has no stream")?;
+    let codec = stream["codec_name"].as_str().unwrap_or_default();
+    let profile = stream["profile"].as_str().unwrap_or_default();
+    let pixel = stream["pix_fmt"].as_str().unwrap_or_default();
+    Ok(match format {
+        "mp4" | "mkv" => codec == "h264" && profile == "High" && pixel == "yuv420p",
+        "webm" => codec == "vp9" && profile == "Profile 0" && pixel == "yuv420p",
+        _ => false,
+    })
 }
 
 fn plan_video_pieces(segments: &[Segment], duration: f64, keyframes: &[f64]) -> Vec<VideoPiece> {
@@ -617,6 +748,11 @@ fn write_full(
     run_ffmpeg(&mut command)
 }
 
+struct SmartCut<'a> {
+    pieces: &'a [VideoPiece],
+    frames: &'a [f64],
+}
+
 fn write_smart_video(
     source: &Path,
     segments: &[Segment],
@@ -624,12 +760,16 @@ fn write_smart_video(
     has_audio: bool,
     format: &str,
     output: &Path,
-    pieces: &[VideoPiece],
+    plan: SmartCut<'_>,
 ) -> Result<()> {
-    let work = work_dir()?;
+    let work = work_dir(output)?;
     let dir = &work.0;
-    let mut piece_paths = Vec::with_capacity(pieces.len());
-    for (index, piece) in pieces.iter().enumerate() {
+    let mut piece_paths = Vec::with_capacity(plan.pieces.len());
+    let mut expected_total = 0;
+    for (index, piece) in plan.pieces.iter().enumerate() {
+        let expected = frame_count_between(plan.frames, piece.range.start, piece.range.end);
+        ensure!(expected > 0, "video piece {:.3}-{:.3} has no frames", piece.range.start, piece.range.end);
+        expected_total += expected;
         let path = dir.join(format!("piece-{index}.{format}"));
         let mut command = Command::new("ffmpeg");
         command
@@ -641,12 +781,17 @@ fn write_smart_video(
             .arg(format!("{:.6}", piece.range.end - piece.range.start))
             .args(["-map", "0:v:0", "-an"]);
         if piece.copy {
-            command.args(["-c:v", "copy", "-avoid_negative_ts", "make_zero"]);
+            command.args(["-c:v", "copy"]);
         } else {
             command.args(encoder_args(format, true, false));
         }
-        command.arg(&path);
+        command.args(["-frames:v", &expected.to_string()]).arg(&path);
         run_ffmpeg(&mut command)?;
+        let actual = video_timing(&path)?.frames.len();
+        ensure!(
+            actual == expected,
+            "video piece {index} has {actual} frames instead of {expected}"
+        );
         piece_paths.push(path);
     }
     let list = dir.join("pieces.txt");
@@ -663,6 +808,11 @@ fn write_smart_video(
         .args(["-map", "0:v:0", "-c:v", "copy", "-an"])
         .arg(&video);
     run_ffmpeg(&mut command)?;
+    let actual_total = video_timing(&video)?.frames.len();
+    ensure!(
+        actual_total == expected_total,
+        "concatenated video has {actual_total} frames instead of {expected_total}"
+    );
     if has_audio && !muted {
         let graph = filter_graph(1, segments, false, true);
         let mut command = Command::new("ffmpeg");
@@ -700,14 +850,26 @@ fn write_trim(source: &Path, segments: &[Segment], muted: bool, output: &Path) -
             .and_then(|ext| ext.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if has_video {
+        if has_video && smart_copy_supported(source, &format)? {
             let duration = probe_duration(source)?;
-            let keyframes = keyframe_times(source)?;
-            let pieces = plan_video_pieces(segments, duration, &keyframes);
+            let timing = video_timing(source)?;
+            let pieces = plan_video_pieces(segments, duration, &timing.keyframes);
             if pieces.iter().any(|piece| piece.copy) {
-                return write_smart_video(
-                    source, segments, muted, has_audio, &format, output, &pieces,
-                );
+                match write_smart_video(
+                    source,
+                    segments,
+                    muted,
+                    has_audio,
+                    &format,
+                    output,
+                    SmartCut { pieces: &pieces, frames: &timing.frames },
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        eprintln!("gnome-capt: smart cut failed, using full re-encode: {error:#}");
+                        let _ = std::fs::remove_file(output);
+                    }
+                }
             }
         }
         write_full(source, segments, muted, has_video, has_audio, &format, output)
@@ -783,7 +945,7 @@ struct Trim {
     history: Vec<Vec<Segment>>,
     selection: Option<(f64, f64)>,
     selection_drag: Option<SelectionDrag>,
-    handle_drag: Option<Handle>,
+    handle_drag: Option<HandleDrag>,
     part_drag: Option<PartDrag>,
     drag_parts: Option<Vec<Part>>,
     drag_before: Option<Vec<Segment>>,
@@ -794,6 +956,8 @@ struct Trim {
     hover_tip_x: f32,
     timeline: Option<Bounds<Pixels>>,
     playback: Option<Child>,
+    playback_link: Option<PathBuf>,
+    frame_reader: Option<JoinHandle<()>>,
     playback_id: u64,
     playing: Option<&'static str>,
     play_started: Option<Instant>,
@@ -868,6 +1032,8 @@ impl Trim {
             hover_tip_x: 0.,
             timeline: None,
             playback: None,
+            playback_link: None,
+            frame_reader: None,
             playback_id: 0,
             playing: None,
             play_started: None,
@@ -884,7 +1050,25 @@ impl Trim {
     }
 
     fn modified(&self) -> bool {
-        !is_full(&self.segments, self.duration)
+        is_modified(&self.segments, self.duration, self.muted)
+    }
+
+    fn dragging(&self) -> bool {
+        self.handle_drag.is_some() || self.part_drag.is_some() || self.selection_drag.is_some()
+    }
+
+    fn cancel_drag(&mut self) {
+        self.selection_drag = None;
+        self.part_drag = None;
+        self.handle_drag = None;
+        self.drag_parts = None;
+        self.drag_before = None;
+        self.drag_changed = false;
+    }
+
+    fn begin_busy(&mut self, label: &'static str) {
+        self.cancel_drag();
+        self.busy = Some(label);
     }
 
     fn stop_playback(&mut self) {
@@ -892,6 +1076,12 @@ impl Trim {
         if let Some(mut child) = self.playback.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(reader) = self.frame_reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(link) = self.playback_link.take() {
+            let _ = std::fs::remove_file(link);
         }
         self.playing = None;
         self.play_started = None;
@@ -912,7 +1102,7 @@ impl Trim {
     }
 
     fn apply_cut(&mut self, next: Vec<Segment>, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.dragging() {
             return;
         }
         let next = merge(next);
@@ -928,7 +1118,7 @@ impl Trim {
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.dragging() {
             return;
         }
         let Some(previous) = self.history.pop() else {
@@ -942,7 +1132,7 @@ impl Trim {
     }
 
     fn keep_selected_removed(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.dragging() {
             return;
         }
         let Some(range) = self.selected_removed else {
@@ -1010,7 +1200,11 @@ impl Trim {
                         }
                         let frame = slot.lock().unwrap_or_else(|error| error.into_inner()).take();
                         if let Some(frame) = frame {
+                            if this.play_started.is_none() {
+                                this.play_started = Some(Instant::now());
+                            }
                             this.apply_frame(frame);
+                            this.update_play_clock();
                             cx.notify();
                         }
                         false
@@ -1054,11 +1248,17 @@ impl Trim {
                         match result {
                             Ok(Some(status)) => {
                                 this.update_play_clock();
+                                if let Some(reader) = this.frame_reader.take() {
+                                    let _ = reader.join();
+                                }
                                 if let Some(slot) = this.frame_slot.take()
                                     && let Some(frame) =
                                         slot.lock().unwrap_or_else(|error| error.into_inner()).take()
                                 {
                                     this.apply_frame(frame);
+                                }
+                                if let Some(link) = this.playback_link.take() {
+                                    let _ = std::fs::remove_file(link);
                                 }
                                 this.playback = None;
                                 this.play_started = None;
@@ -1078,6 +1278,12 @@ impl Trim {
                                 if let Some(mut child) = this.playback.take() {
                                     let _ = child.kill();
                                     let _ = child.wait();
+                                }
+                                if let Some(reader) = this.frame_reader.take() {
+                                    let _ = reader.join();
+                                }
+                                if let Some(link) = this.playback_link.take() {
+                                    let _ = std::fs::remove_file(link);
                                 }
                                 this.play_started = None;
                                 this.playing = None;
@@ -1099,25 +1305,40 @@ impl Trim {
 
     fn play_path(&mut self, path: &Path, label: &'static str, cx: &mut Context<Self>) {
         self.stop_playback();
-        let args = playback_args(path, self.preview_size, self.has_audio && !self.muted);
+        let link = match playback_link(path) {
+            Ok(link) => link,
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let args = playback_args(&link, self.preview_size, self.has_audio && !self.muted);
         let mut command = Command::new("gst-launch-1.0");
         command
             .args(args)
             .stdin(Stdio::null())
             .stdout(if self.preview_size.is_some() { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::null());
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = link.parent() {
             command.current_dir(parent);
+        }
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
         }
         match command.spawn() {
             Ok(mut child) => {
+                let mut reader_handle = None;
                 let slot = if let Some([width, height]) = self.preview_size {
                     match child.stdout.take() {
                         Some(mut stdout) => {
                             let slot = Arc::new(Mutex::new(None));
                             let reader_slot = slot.clone();
                             let frame_bytes = width as usize * height as usize * 4;
-                            std::thread::spawn(move || {
+                            reader_handle = Some(std::thread::spawn(move || {
                                 loop {
                                     let mut frame = vec![0; frame_bytes];
                                     if stdout.read_exact(&mut frame).is_err() {
@@ -1125,7 +1346,7 @@ impl Trim {
                                     }
                                     *reader_slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(frame);
                                 }
-                            });
+                            }));
                             Some(slot)
                         }
                         None => None,
@@ -1133,14 +1354,21 @@ impl Trim {
                 } else {
                     None
                 };
+                let video_frames = slot.is_some();
                 self.playback_id += 1;
                 let id = self.playback_id;
                 self.frame_slot = slot.clone();
+                self.frame_reader = reader_handle;
+                self.playback_link = Some(link);
                 self.playback = Some(child);
                 self.playing = Some(label);
-                self.play_started = Some(Instant::now());
+                self.play_started = if video_frames { None } else { Some(Instant::now()) };
                 self.play_elapsed = 0.;
-                self.play_time = Some(0.);
+                self.play_time = Some(if label == "edited" {
+                    edited_to_source(&self.segments, 0.)
+                } else {
+                    0.
+                });
                 self.error = None;
                 if let Some(slot) = slot {
                     self.poll_frames(id, slot, cx);
@@ -1148,6 +1376,7 @@ impl Trim {
                 self.poll_playback(id, cx);
             }
             Err(error) => {
+                let _ = std::fs::remove_file(link);
                 self.playing = None;
                 self.error = Some(format!("cannot start playback: {error}"));
             }
@@ -1156,7 +1385,7 @@ impl Trim {
     }
 
     fn play_all(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.dragging() {
             return;
         }
         let source = self.source.clone();
@@ -1164,7 +1393,7 @@ impl Trim {
     }
 
     fn play_edited(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.dragging() {
             return;
         }
         if !self.modified() {
@@ -1187,7 +1416,7 @@ impl Trim {
         let segments = self.segments.clone();
         let muted = self.muted;
         let target = output.clone();
-        self.busy = Some("Preparing preview…");
+        self.begin_busy("Preparing preview…");
         self.stop_playback();
         self.error = None;
         cx.notify();
@@ -1221,7 +1450,7 @@ impl Trim {
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.kind != "video" || !self.has_audio {
+        if self.busy.is_some() || self.dragging() || self.kind != "video" || !self.has_audio {
             return;
         }
         self.muted = !self.muted;
@@ -1231,7 +1460,7 @@ impl Trim {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() || !self.modified() {
+        if self.busy.is_some() || self.dragging() || !self.modified() {
             return;
         }
         let output = match unique_output(&self.source) {
@@ -1249,7 +1478,7 @@ impl Trim {
         let preview = self.preview.clone();
         let target = output.clone();
         let handle = window.window_handle();
-        self.busy = Some("Saving…");
+        self.begin_busy("Saving…");
         self.error = None;
         cx.notify();
         cx.spawn(async move |weak, cx| {
@@ -1366,24 +1595,37 @@ impl Trim {
             .unwrap_or_default()
     }
 
+    fn handle_time(&self, handle: Handle) -> Option<f64> {
+        match handle {
+            Handle::SelectionStart => self.selection.map(|(start, _)| start),
+            Handle::SelectionEnd => self.selection.map(|(_, end)| end),
+            Handle::Boundary(boundary) => {
+                let parts = timeline_parts(&self.segments, self.duration);
+                if parts.is_empty() {
+                    None
+                } else if boundary == 0 {
+                    Some(0.)
+                } else if boundary == parts.len() {
+                    Some(self.duration)
+                } else {
+                    parts.get(boundary - 1).map(|part| part.range.end)
+                }
+            }
+        }
+    }
+
     fn hit_handle(&self, at: Point<Pixels>) -> Option<Handle> {
         let area = self.timeline_hit_area()?;
         if !area.contains(&at) {
             return None;
         }
-        let hit = px(11.);
-        for (handle, time) in self
+        let handles: Vec<(Handle, f32)> = self
             .selection_handles()
             .into_iter()
             .chain(self.boundary_handles())
-        {
-            if let Some(x) = self.timeline_x(time)
-                && (at.x - x).abs() <= hit
-            {
-                return Some(handle);
-            }
-        }
-        None
+            .filter_map(|(handle, time)| self.timeline_x(time).map(|x| (handle, f32::from(x))))
+            .collect();
+        nearest_handle(f32::from(at.x), &handles)
     }
 
     fn can_keep_removed(&self) -> bool {
@@ -1441,8 +1683,16 @@ impl Trim {
         }
         let time = self.time_at(event.position.x);
         let parts = timeline_parts(&self.segments, self.duration);
-        if let Some(handle) = self.hit_handle(event.position) {
-            self.handle_drag = Some(handle);
+        if !event.modifiers.shift
+            && let Some(handle) = self.hit_handle(event.position)
+        {
+            let handle_time = self.handle_time(handle).unwrap_or(time);
+            self.handle_drag = Some(HandleDrag {
+                handle,
+                start_x: f32::from(event.position.x),
+                offset: handle_time - time,
+                moved: false,
+            });
             self.drag_parts = matches!(handle, Handle::Boundary(_)).then(|| parts.clone());
             self.drag_before = matches!(handle, Handle::Boundary(_)).then(|| self.segments.clone());
             self.drag_changed = false;
@@ -1494,61 +1744,84 @@ impl Trim {
         cx.notify();
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.handle_drag {
-            let time = self.time_at(event.position.x);
-            let mut changed = false;
-            if let Handle::Boundary(boundary) = handle {
-                let origin = self.drag_parts.clone().unwrap_or_default();
-                let next = drag_boundary(&origin, self.duration, boundary, time);
-                if next != self.segments {
-                    if !self.drag_changed {
-                        if let Some(original) = self.drag_before.take() {
-                            self.history.push(original);
-                        }
-                        self.drag_changed = true;
-                    }
-                    self.segments = next;
-                    self.selected_removed = None;
-                    self.invalidate_preview();
-                    self.error = None;
-                    changed = true;
-                }
-            } else if let Some((start, end)) = self.selection {
-                let time = time.clamp(0., self.duration);
-                match handle {
-                    Handle::SelectionStart => {
-                        if time <= end - Segment::MIN {
-                            self.selection = Some((time, end));
-                        } else {
-                            self.selection = Some((end, time.max(end)));
-                            self.handle_drag = Some(Handle::SelectionEnd);
-                        }
-                    }
-                    Handle::SelectionEnd => {
-                        if time >= start + Segment::MIN {
-                            self.selection = Some((start, time));
-                        } else {
-                            self.selection = Some((time.min(start), start));
-                            self.handle_drag = Some(Handle::SelectionStart);
-                        }
-                    }
-                    _ => {}
-                }
-                self.selected_removed = None;
-                changed = true;
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            if self.dragging() {
+                self.cancel_drag();
+                cx.notify();
             }
+            return;
+        }
+        let x = f32::from(position.x);
+        if let Some(mut drag) = self.handle_drag {
+            if !drag.moved {
+                if !drag_exceeded(drag.start_x, x) {
+                    return;
+                }
+                drag.moved = true;
+            }
+            let time = (self.time_at(position.x) + drag.offset).clamp(0., self.duration);
+            let mut changed = false;
+            match drag.handle {
+                Handle::Boundary(boundary) => {
+                    let origin = self.drag_parts.clone().unwrap_or_default();
+                    if origin.is_empty() {
+                        self.handle_drag = Some(drag);
+                        return;
+                    }
+                    let next = drag_boundary(&origin, self.duration, boundary, time);
+                    if next != self.segments {
+                        if !self.drag_changed {
+                            if let Some(original) = self.drag_before.take() {
+                                self.history.push(original);
+                            }
+                            self.drag_changed = true;
+                        }
+                        self.segments = next;
+                        self.selected_removed = None;
+                        self.invalidate_preview();
+                        self.error = None;
+                        changed = true;
+                    }
+                }
+                Handle::SelectionStart | Handle::SelectionEnd => {
+                    if let Some((start, end)) = self.selection {
+                        match drag.handle {
+                            Handle::SelectionStart => {
+                                if time <= end - Segment::MIN {
+                                    self.selection = Some((time, end));
+                                } else {
+                                    self.selection = Some((end, time.max(end)));
+                                    drag.handle = Handle::SelectionEnd;
+                                }
+                            }
+                            Handle::SelectionEnd => {
+                                if time >= start + Segment::MIN {
+                                    self.selection = Some((start, time));
+                                } else {
+                                    self.selection = Some((time.min(start), start));
+                                    drag.handle = Handle::SelectionStart;
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.selected_removed = None;
+                        changed = true;
+                    }
+                }
+            }
+            self.handle_drag = Some(drag);
             if changed {
                 cx.notify();
             }
             return;
         }
         if let Some(mut drag) = self.part_drag {
-            if (f32::from(event.position.x) - drag.start_x).abs() > 2. {
+            if !drag.moved && drag_exceeded(drag.start_x, x) {
                 drag.moved = true;
             }
             if drag.moved {
-                let time = self.time_at(event.position.x);
+                let time = self.time_at(position.x);
                 let origin = self.drag_parts.clone().unwrap_or_default();
                 let next = move_part(&origin, self.duration, drag.index, time - drag.start_time);
                 if next != self.segments {
@@ -1569,11 +1842,11 @@ impl Trim {
             return;
         }
         if let Some(mut drag) = self.selection_drag {
-            if (f32::from(event.position.x) - drag.start_x).abs() > 2. {
+            if !drag.moved && drag_exceeded(drag.start_x, x) {
                 drag.moved = true;
             }
             if drag.moved {
-                let time = self.time_at(event.position.x);
+                let time = self.time_at(position.x);
                 self.selection = Some((drag.anchor.min(time), drag.anchor.max(time)));
                 self.selected_removed = None;
                 cx.notify();
@@ -1581,11 +1854,28 @@ impl Trim {
             self.selection_drag = Some(drag);
             return;
         }
-        self.update_hover(event.position, cx);
+        self.update_hover(position, cx);
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            if self.dragging() {
+                self.cancel_drag();
+                cx.notify();
+            }
+            return;
+        }
+        if self.dragging() && event.pressed_button != Some(MouseButton::Left) {
+            self.finish_drag(cx);
+            return;
+        }
+        self.drag_to(event.position, cx);
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        let mut had_drag = false;
         if let Some(drag) = self.part_drag.take() {
+            had_drag = true;
             if !drag.moved {
                 if !drag.part.kept {
                     self.selected_removed = Some(drag.part.range);
@@ -1595,26 +1885,16 @@ impl Trim {
                     self.selection = Some((drag.start_time, drag.start_time));
                 }
             }
-            self.drag_parts = None;
-            self.drag_before = None;
-            self.drag_changed = false;
-            cx.notify();
-            return;
-        }
-        if self.handle_drag.take().is_some() {
+        } else if self.handle_drag.take().is_some() {
+            had_drag = true;
             if self.drag_changed {
                 let segments = std::mem::take(&mut self.segments);
                 self.segments = merge(segments);
                 self.selected_removed = None;
                 self.invalidate_preview();
             }
-            self.drag_parts = None;
-            self.drag_before = None;
-            self.drag_changed = false;
-            cx.notify();
-            return;
-        }
-        if let Some(drag) = self.selection_drag.take() {
+        } else if let Some(drag) = self.selection_drag.take() {
+            had_drag = true;
             if !drag.moved
                 && let Some(part) = drag.part
                 && !part.kept
@@ -1622,8 +1902,25 @@ impl Trim {
                 self.selected_removed = Some(part.range);
                 self.selection = None;
             }
+        }
+        self.cancel_drag();
+        if had_drag {
             cx.notify();
         }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            if self.dragging() {
+                self.cancel_drag();
+                cx.notify();
+            }
+            return;
+        }
+        if self.dragging() {
+            self.drag_to(event.position, cx);
+        }
+        self.finish_drag(cx);
     }
 
     fn close(&mut self, window: &mut Window, _: &mut Context<Self>) {
@@ -1633,7 +1930,7 @@ impl Trim {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.dragging() {
             cx.stop_propagation();
             return;
         }
@@ -1719,7 +2016,7 @@ impl Trim {
                 window.paint_quad(fill(line, rgb(TEXT)));
             }
         }
-        let active = self.handle_drag.or(self.hover_handle);
+        let active = self.handle_drag.map(|drag| drag.handle).or(self.hover_handle);
         let draw_handle = |window: &mut Window, x: Pixels, handle: Handle| {
             let selection = matches!(handle, Handle::SelectionStart | Handle::SelectionEnd);
             let is_active = active == Some(handle);
@@ -2061,11 +2358,14 @@ impl Render for Trim {
 #[cfg(test)]
 mod tests {
     use super::{
-        PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, Segment, VideoPiece, cut_after, cut_before, cut_range,
-        drag_boundary, edited_duration, edited_to_source, format_time, is_full, move_part,
-        plan_video_pieces, playback_args, preview_size, probe_duration, probe_streams, timeline_parts,
-        unique_output, write_trim,
+        Handle, PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, Segment, VideoPiece, cut_after, cut_before,
+        cut_range, drag_boundary, drag_exceeded, edited_duration, edited_to_source, format_time,
+        is_full, is_modified, move_part, nearest_handle, plan_video_pieces, playback_args,
+        playback_link_in, preview_size, probe_duration, probe_streams, probe_video_size,
+        smart_copy_supported, timeline_parts, unique_output, work_dir, write_trim,
     };
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
     use std::process::Command;
 
@@ -2192,20 +2492,26 @@ mod tests {
     }
 
     fn make_video(path: &Path, format: &str) {
+        make_video_duration(path, format, 4.);
+    }
+
+    fn make_video_duration(path: &Path, format: &str, seconds: f64) {
+        let seconds = seconds.to_string();
         let mut command = Command::new("ffmpeg");
         command.args([
             "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-ac", "2", "-t", "4",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-ac", "2", "-t",
+            &seconds,
         ]);
         if format == "webm" {
             command.args([
-                "-c:v", "libvpx-vp9", "-g", "60", "-b:v", "200k", "-deadline", "realtime",
-                "-cpu-used", "8", "-c:a", "libopus", "-b:a", "96k",
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-g", "60", "-b:v", "200k",
+                "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus", "-b:a", "96k",
             ]);
         } else {
             command.args([
-                "-c:v", "libx264", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
-                "-c:a", "aac", "-b:a", "128k",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "60", "-keyint_min", "60",
+                "-sc_threshold", "0", "-c:a", "aac", "-b:a", "128k",
             ]);
         }
         assert!(command.arg(path).status().unwrap().success());
@@ -2336,5 +2642,162 @@ mod tests {
                 VideoPiece { range: seg(6., 7.), copy: false },
             ]
         );
+    }
+
+    #[test]
+    fn smart_cut_stops_at_exact_boundary_for_each_container() {
+        let dir = temp_dir("boundary");
+        for format in ["mp4", "webm", "mkv"] {
+            let source = dir.join(format!("source.{format}"));
+            make_video_duration(&source, format, 6.);
+            assert!(smart_copy_supported(&source, format).unwrap(), "{format} should use smart cut");
+            let output = dir.join(format!("trimmed.{format}"));
+            write_trim(&source, &[seg(1., 5.)], false, &output).unwrap();
+            let frames = video_frames(&output);
+            assert_eq!(frames, 120, "{format} frames");
+            let audio = audio_seconds(&output);
+            assert!((3.9..=4.1).contains(&audio), "{format} audio {audio}s");
+            let duration = probe_duration(&output).unwrap();
+            assert!((duration - 4.).abs() < 0.08, "{format} duration {duration}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_cut_falls_back_for_incompatible_codec() {
+        let dir = temp_dir("fallback");
+        let webm = dir.join("source.webm");
+        make_video(&webm, "webm");
+        let source = dir.join("source.mkv");
+        std::fs::rename(&webm, &source).unwrap();
+        assert!(!smart_copy_supported(&source, "mkv").unwrap());
+        let output = dir.join("trimmed.mkv");
+        write_trim(&source, &[seg(1., 3.)], false, &output).unwrap();
+        assert!((58..=62).contains(&video_frames(&output)));
+        let codec = Command::new("ffprobe")
+            .args([
+                "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+                "-of", "default=nw=1:nk=1",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&codec.stdout).trim(), "h264");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotated_video_reports_display_size() {
+        let dir = temp_dir("rotation");
+        let source = dir.join("source.mp4");
+        make_video_duration(&source, "mp4", 1.);
+        let rotated = dir.join("rotated.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
+            .arg(&source)
+            .args(["-c", "copy"])
+            .arg(&rotated)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(probe_video_size(&source).unwrap(), [160, 120]);
+        assert_eq!(probe_video_size(&rotated).unwrap(), [120, 160]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_art_is_treated_as_audio() {
+        let dir = temp_dir("cover");
+        let audio = dir.join("audio.flac");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=48000", "-t", "2", "-c:a", "flac",
+                ])
+                .arg(&audio)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cover = dir.join("cover.png");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=32x32", "-frames:v", "1"])
+                .arg(&cover)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let source = dir.join("source.flac");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&audio)
+                .arg("-i")
+                .arg(&cover)
+                .args([
+                    "-map", "0:a", "-map", "1:v", "-c", "copy", "-disposition:v", "attached_pic",
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(probe_streams(&source).unwrap(), (false, true));
+        let output = dir.join("trimmed.flac");
+        write_trim(&source, &[seg(0., 1.)], false, &output).unwrap();
+        assert_eq!(probe_streams(&output).unwrap(), (false, true));
+        let duration = probe_duration(&output).unwrap();
+        assert!((duration - 1.).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_uses_safe_symlink_name() {
+        let dir = temp_dir("playback-link");
+        let source = dir.join(OsString::from_vec(b"a\\b'\" \xff.webm".to_vec()));
+        std::fs::write(&source, b"media").unwrap();
+        let link = playback_link_in(&dir, &source).unwrap();
+        assert_eq!(std::fs::canonicalize(&link).unwrap(), std::fs::canonicalize(&source).unwrap());
+        let args = playback_args(&link, None, true);
+        let location = args.iter().find(|arg| arg.starts_with("location=")).unwrap();
+        assert!(location.contains("trim-play-"));
+        assert!(!location.contains('\\') && !location.contains('\'') && !location.contains('"'));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nearest_handle_leaves_middle_clickable() {
+        let nearby = [(Handle::Boundary(1), 100.), (Handle::Boundary(2), 108.)];
+        assert_eq!(nearest_handle(100.5, &nearby), Some(Handle::Boundary(1)));
+        assert_eq!(nearest_handle(107.5, &nearby), Some(Handle::Boundary(2)));
+        assert_eq!(nearest_handle(104., &nearby), None);
+        let narrow = [(Handle::Boundary(1), 100.), (Handle::Boundary(2), 104.)];
+        assert_eq!(nearest_handle(102., &narrow), None);
+        assert_eq!(nearest_handle(101., &narrow), Some(Handle::Boundary(1)));
+        assert!(!drag_exceeded(100., 101.5));
+        assert!(drag_exceeded(100., 102.5));
+    }
+
+    #[test]
+    fn muting_alone_counts_as_modified() {
+        let full = [seg(0., 12.)];
+        assert!(!is_modified(&full, 12., false));
+        assert!(is_modified(&full, 12., true));
+    }
+
+    #[test]
+    fn trim_work_folder_sits_next_to_output() {
+        let dir = temp_dir("workdir");
+        let output = dir.join("out.mp4");
+        let work = work_dir(&output).unwrap();
+        assert_eq!(work.0.parent(), Some(dir.as_path()));
+        assert!(work.0.is_dir());
+        let path = work.0.clone();
+        drop(work);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
