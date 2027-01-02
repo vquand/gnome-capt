@@ -53,7 +53,7 @@ fn capture_monitors() -> Result<Vec<(Desktop, RgbaImage)>> {
     let captures: Vec<_> = monitor_areas(&state)
         .into_iter()
         .map(|rect| {
-            std::thread::spawn(move || record::still(&Area { rect, pixels: [0, 0], pointer: false }).map(|png| (rect, png)))
+            std::thread::spawn(move || record::still(&Area { rect, pixels: [0, 0], pointer: false, window: None }).map(|png| (rect, png)))
         })
         .collect();
     let screens: Vec<_> = captures

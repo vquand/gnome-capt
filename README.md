@@ -18,7 +18,7 @@ Written in Rust with GPUI.
 
 ![Video recording overlay with area selection and recording controls](docs/screenshots/video.webp)
 
-*Record the screen or an area with no sound, system sound, or the sound of one app. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.*
+*Record the screen, an area or a window with no sound, system sound, or the sound of one app. Choosing an area shows the live desktop. The sound button shows the icon of the app you picked. A button next to the clock shows the time and stops the recording; over a full-screen app, a small floating island does.*
 
 - **Fast encoding**: mp4 and mkv use the NVIDIA encoder when there is one with memory to spare, otherwise the CPU. webm always uses the CPU.
 

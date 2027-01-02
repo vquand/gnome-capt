@@ -290,6 +290,8 @@ fn open(loading: std::thread::JoinHandle<Result<Loaded>>) -> Result<()> {
             cx.update(|cx| {
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                    // Video mode leaves the desktop visible instead of painting its frozen picture.
+                    window_background: WindowBackgroundAppearance::Transparent,
                     ..window_options("Screen Capture", bounds.size, cx)
                 };
                 let opened = cx.open_window(options, move |window, cx| {
@@ -477,9 +479,6 @@ impl Overlay {
         }
         self.mode = mode;
         self.menu = None;
-        if mode == Mode::Video && self.pick == Pick::Window {
-            self.pick = Pick::Area;
-        }
         cx.notify();
     }
 
@@ -546,7 +545,7 @@ impl Overlay {
             "enter" => self.record(),
             "s" => self.pick = Pick::Area,
             "c" => self.pick = Pick::Screen(self.desktop.monitor),
-            "w" if self.mode == Mode::Image && !self.desktop.windows.is_empty() => self.pick = Pick::Window,
+            "w" if self.mode != Mode::Audio && !self.desktop.windows.is_empty() => self.pick = Pick::Window,
             "p" => self.show_pointer = !self.show_pointer,
             "v" => self.set_mode(self.mode.next(), cx),
             _ => return,
@@ -655,29 +654,51 @@ impl Overlay {
     }
 
     fn record(&mut self) {
-        // An area on this monitor, or all of another one.
-        let source = match self.other_index() {
-            Some(index) => {
-                let desktop = &self.others[index].desktop;
-                let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
-                Some((desktop, Bounds::new(Point::default(), size(width, height))))
-            }
-            None => self.selection().map(|area| (&self.desktop, area)),
+        let video = if self.pick == Pick::Window {
+            self.window.and_then(|index| self.desktop.windows.get(index)).map(|target| {
+                let [x, y, w, h] = target.rect;
+                let desktop = &self.desktop;
+                let scale = self
+                    .other_index()
+                    .and_then(|index| self.others[index].desktop.monitor_scale)
+                    .or(desktop.monitor_scale)
+                    .unwrap_or(desktop.scale);
+                let round = |value: f32| value.round() as i32;
+                let even = |length: i32| (length & !1).max(2);
+                let (w, h) = (even(round(w)), even(round(h)));
+                Area {
+                    rect: [desktop.monitor[0] + round(x), desktop.monitor[1] + round(y), w, h],
+                    pixels: [w, h].map(|length| (length as f32 * scale).round() as u32),
+                    pointer: self.show_pointer,
+                    window: Some(target.id),
+                }
+            })
+        } else {
+            // An area on this monitor, or all of another one.
+            let source = match self.other_index() {
+                Some(index) => {
+                    let desktop = &self.others[index].desktop;
+                    let [_, _, width, height] = desktop.monitor.map(|v| px(v as f32));
+                    Some((desktop, Bounds::new(Point::default(), size(width, height))))
+                }
+                None => self.selection().map(|area| (&self.desktop, area)),
+            };
+            source.map(|(desktop, area)| {
+                let [left, top, _, _] = desktop.monitor;
+                let round = |v: Pixels| f32::from(v).round() as i32;
+                let (x, y) = (round(area.left()), round(area.top()));
+                // Video needs even sizes. Cutting a pixel is sharper than scaling.
+                let even = |length: i32| (length & !1).max(2);
+                let scale = desktop.monitor_scale.unwrap_or(desktop.scale);
+                let (w, h) = (even(round(area.right()) - x), even(round(area.bottom()) - y));
+                Area {
+                    rect: [left + x, top + y, w, h],
+                    pixels: [w, h].map(|v| (v as f32 * scale).round() as u32),
+                    pointer: self.show_pointer,
+                    window: None,
+                }
+            })
         };
-        let video = source.map(|(desktop, area)| {
-            let [left, top, _, _] = desktop.monitor;
-            let round = |v: Pixels| f32::from(v).round() as i32;
-            let (x, y) = (round(area.left()), round(area.top()));
-            // Video needs even sizes. Cutting a pixel is sharper than scaling.
-            let even = |length: i32| (length & !1).max(2);
-            let scale = desktop.monitor_scale.unwrap_or(desktop.scale);
-            let (w, h) = (even(round(area.right()) - x), even(round(area.bottom()) - y));
-            Area {
-                rect: [left + x, top + y, w, h],
-                pixels: [w, h].map(|v| (v as f32 * scale).round() as u32),
-                pointer: self.show_pointer,
-            }
-        });
         let job = Job { video, sound: self.sound().clone() };
         become_command(&["record", &json!(job).to_string()]);
     }
@@ -969,7 +990,7 @@ impl Overlay {
                 row.child(
                     group()
                         .child(self.screen_picker(cx))
-                        .when(self.mode == Mode::Image && !self.desktop.windows.is_empty(), |group| {
+                        .when(self.mode != Mode::Audio && !self.desktop.windows.is_empty(), |group| {
                             group.child(self.window_picker(cx))
                         })
                         .child(icon_button("area", "Area", self.pick == Pick::Area).on_click(cx.listener(
@@ -1041,11 +1062,15 @@ impl Overlay {
             }
             return;
         }
-        let _ = window.paint_image(bounds, bounds, Corners::default(), self.picture.clone(), 0, false);
-        if let (true, Some((image, picture)), Some(at)) = (self.show_pointer, &self.pointer, &self.desktop.pointer) {
-            let size = size(px(image.width() as f32), px(image.height() as f32)).map(|v| v / self.desktop.scale);
-            let place = Bounds::new(bounds.origin + point(px(at.x), px(at.y)), size);
-            let _ = window.paint_image(place, place, Corners::default(), picture.clone(), 0, false);
+        if self.mode != Mode::Video {
+            let _ = window.paint_image(bounds, bounds, Corners::default(), self.picture.clone(), 0, false);
+            if let (true, Some((image, picture)), Some(at)) =
+                (self.show_pointer, &self.pointer, &self.desktop.pointer)
+            {
+                let size = size(px(image.width() as f32), px(image.height() as f32)).map(|v| v / self.desktop.scale);
+                let place = Bounds::new(bounds.origin + point(px(at.x), px(at.y)), size);
+                let _ = window.paint_image(place, place, Corners::default(), picture.clone(), 0, false);
+            }
         }
         let Some(selection) = self.selection() else {
             window.paint_quad(fill(bounds, rgba(0x000000b0)));

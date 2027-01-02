@@ -78,6 +78,7 @@ class Run {
         this._screens = new Map();
         this._preview = null;
         this._finished = false;
+        this._overlayLock = false;
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE,
         });
@@ -90,6 +91,7 @@ class Run {
         this._readLine();
         this._process.wait_async(null, () => {
             this._finished = true;
+            this.releaseUnredirect();
             // First, so that no error below can block the Print key.
             this.clearPreview();
             this._owner.finished(this);
@@ -105,6 +107,7 @@ class Run {
     async sendDesktop(video, recording) {
         // Until the overlay closes, so that a second Print does not open another one.
         this.choosing = true;
+        this.holdUnredirect();
         const monitor = Main.layoutManager.currentMonitor;
         this.monitorIndex = monitor.index;
         this.folder = GLib.build_filenamev(
@@ -157,13 +160,13 @@ class Run {
             }));
         for (const {file, source} of others)
             this._screens.set(file, source);
-        await writeMonitor(monitor, 'screen.png');
-
+        const writing = [writeMonitor(monitor, 'screen.png')];
         let pointer = null;
         if (pointerContent) {
-            await writePng(pointerContent, 1, `${this.folder}/pointer.png`);
+            writing.push(writePng(pointerContent, 1, `${this.folder}/pointer.png`));
             pointer = {x: pointerAt.x - monitor.x, y: pointerAt.y - monitor.y, scale: pointerScale};
         }
+        await Promise.all(writing);
         this._send({
             dir: this.folder,
             monitor: [monitor.x, monitor.y, monitor.width, monitor.height],
@@ -200,6 +203,21 @@ class Run {
     clearPreview() {
         this._preview?.destroy();
         this._preview = null;
+    }
+
+    // A transparent fullscreen surface can be scanned out as opaque black.
+    holdUnredirect() {
+        if (this._overlayLock)
+            return;
+        this._overlayLock = true;
+        global.compositor.disable_unredirect();
+    }
+
+    releaseUnredirect() {
+        if (!this._overlayLock)
+            return;
+        this._overlayLock = false;
+        global.compositor.enable_unredirect();
     }
 
     stop() {
@@ -259,6 +277,7 @@ class Run {
                 stopWatchingSize();
                 skipEffect();
                 this.clearPreview();
+                this.releaseUnredirect();
                 this.choosing = false;
                 this._windows.clear();
                 this._screens.clear();
@@ -343,6 +362,9 @@ export default class GnomeCaptExtension extends Extension {
     enable() {
         // Editors that were open when the screen locked are still there.
         this._runs ??= new Set();
+        // Start GPUI before Print is pressed, like Shell's already-built capture controls.
+        this.program = findProgram();
+        this._warmRun = this.program ? this._run(['capture']) : null;
         // Both the Print key and the quick settings button call this method.
         const original = Main.screenshotUI.open;
         Main.screenshotUI.open = async mode => {
@@ -373,14 +395,15 @@ export default class GnomeCaptExtension extends Extension {
         this._service = null;
         global.display.disconnectObject(this);
         for (const run of this._runs) {
-            // An overlay is of no use without the extension.
-            if (run.choosing)
+            // An overlay or an unused pre-started process is of no use without the extension.
+            if (run.choosing || run === this._warmRun)
                 run.kill();
             else
                 run.stop();
         }
         this._removeControls();
         this._runs = new Set([...this._runs].filter(run => run.annotating));
+        this._warmRun = null;
         this._starting = false;
     }
 
@@ -390,7 +413,8 @@ export default class GnomeCaptExtension extends Extension {
         this._starting = true;
         let run;
         try {
-            run = this._run(['capture']);
+            run = this._warmRun ?? this._run(['capture']);
+            this._warmRun = null;
             await run.sendDesktop(video, !!this._recording);
         } catch (e) {
             // The screen locked in the meantime.
@@ -412,8 +436,14 @@ export default class GnomeCaptExtension extends Extension {
 
     finished(run) {
         this._runs.delete(run);
+        const wasWarm = this._warmRun === run;
+        if (wasWarm)
+            this._warmRun = null;
         if (this._recording === run)
             this._removeControls();
+        // A broken pre-started process must not start an endless sequence of new ones.
+        if (this._service && !wasWarm && !this._warmRun)
+            this._warmRun = this._run(['capture']);
     }
 
     recordingStarted(run, rect) {

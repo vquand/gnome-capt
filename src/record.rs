@@ -34,6 +34,9 @@ pub struct Area {
     pub rect: [i32; 4],
     pub pixels: [u32; 2],
     pub pointer: bool,
+    /// Record this Mutter window instead of the rectangle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,11 +254,19 @@ impl ScreenCast {
         let session = proxy(session, "org.gnome.Mutter.ScreenCast.Session")?;
 
         let [x, y, w, h] = area.rect;
-        let options = HashMap::from([
-            ("cursor-mode", Variant::from(area.pointer as u32)),
-            ("is-recording", Variant::from(quiet)),
-        ]);
-        let stream: OwnedObjectPath = session.call("RecordArea", &(x, y, w, h, options))?;
+        let cursor = ("cursor-mode", Variant::from(area.pointer as u32));
+        let recording = ("is-recording", Variant::from(quiet));
+        let stream: OwnedObjectPath = if let Some(window) = area.window {
+            let options = HashMap::from([
+                ("window-id", Variant::from(window)),
+                cursor,
+                recording,
+            ]);
+            session.call("RecordWindow", &(options,))?
+        } else {
+            let options = HashMap::from([cursor, recording]);
+            session.call("RecordArea", &(x, y, w, h, options))?
+        };
         let stream = proxy(stream, "org.gnome.Mutter.ScreenCast.Stream")?;
         let mut added = stream.receive_signal("PipeWireStreamAdded")?;
         let mut closed = session.receive_signal("Closed")?;
@@ -474,5 +485,20 @@ mod tests {
     fn lists_each_playing_app_once() {
         let names: Vec<_> = running_apps(&graph()).into_iter().map(|(app, _)| app.name).collect();
         assert_eq!(names, ["Music"]);
+    }
+
+    #[test]
+    fn area_window_is_optional() {
+        let plain: Area = serde_json::from_str(
+            r#"{"rect":[0,0,100,100],"pixels":[100,100],"pointer":false}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.window, None);
+        let job = Job {
+            video: Some(Area { window: Some(42), ..plain }),
+            sound: Sound::Off,
+        };
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back.video.unwrap().window, Some(42));
     }
 }
