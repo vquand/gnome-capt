@@ -110,10 +110,13 @@ These failures already happened and looked like unrelated bugs at first.
 - Do not trim with ffmpeg's concat demuxer `inpoint`/`outpoint`. Stream-copy
   snaps to keyframes and keeps removed media; re-encoding that concat output
   still keeps removed audio and video (keeping 2–8 s of 8 s produced all 8 s).
-  Use `-filter_complex` with `trim`/`atrim` per segment, `setpts`/`asetpts`,
-  and the `concat` filter. Video is re-encoded at high quality (H.264 CRF 18 or
-  VP9 CRF 24), while FLAC and WAV stay lossless. FLAC cut on frame boundaries
-  gives the wrong duration even when lossless, so `atrim` is required.
+  For video, split each kept segment into GOP-aligned interior pieces copied
+  with `-c:v copy` and partial boundary GOPs re-encoded locally (H.264 CRF 18
+  or VP9 CRF 24). Probe keyframes with packet flags (`K`); `-skip_frame nokey`
+  misreports VP9. Rebuild audio with `-filter_complex` `atrim`/`asetpts` + `concat`
+  so audio cuts stay exact, and fall back to full `trim`/`atrim` + `concat`
+  re-encode when no complete GOP can be copied. FLAC and WAV stay lossless.
+  Muted video omits audio from output and playback.
 - **Playback stays in the trim window:** do not spawn `gst-play-1.0`, which
   opens a separate player window. `gst-launch-1.0` decodes video to raw RGBA
   through `fdsink fd=1 sync=true`; the Rust thread reads fixed-size frames and
@@ -131,6 +134,6 @@ These failures already happened and looked like unrelated bugs at first.
   `ffprobe` to test exact cuts across MP4, WebM and FLAC; they cannot be pure
   Rust tests. The CI workflow must install the `ffmpeg` package, or the tests
   fail with `NotFound` before testing anything.
-- Trigger: replacing the trim/atrim filters with concat demuxer `inpoint` or
-  `-c copy`, removing the busy close guard, choosing output names with a plain
-  `exists()` check, or dropping `ffmpeg` from the CI system packages.
+- Trigger: replacing selective GOP copying with full re-encode or concat
+  demuxer `inpoint`, removing the busy close guard, choosing output names with
+  a plain `exists()` check, or dropping `ffmpeg` from the CI system packages.

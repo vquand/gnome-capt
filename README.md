@@ -28,7 +28,7 @@ Written in Rust with GPUI.
 
 *Record sound only, from the system or one app. The live preview button keeps the desktop visible while you choose the source.*
 
-- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. The timeline shows start and end handles on every part: drag handles to trim or cut, drag the middle of a kept or removed part to move it along the recording, and Shift-drag to select a range. Hover parts to see their duration, and click a removed part then **Keep** to restore it. Replay the original or edited version in the same window with an orange playhead and position, original-total and edited-total timers, then save. Cuts use ffmpeg trim filters and concat so video and audio boundaries are exact; video is re-encoded at high quality, and FLAC/WAV stay lossless. Button tooltips show shortcuts.
+- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. The timeline shows start and end handles on every part: drag handles to trim or cut, drag the middle of a kept or removed part to move it along the recording, and Shift-drag to select a range. Hover parts to see their duration, and click a removed part then **Keep** to restore it. Replay the original or edited version in the same window with an orange playhead and position, original-total and edited-total timers, then save. Untouched GOP-aligned video is stream-copied; only partial GOPs at cut boundaries are re-encoded, while audio is rebuilt exactly. FLAC/WAV stay lossless. **Mute** removes audio from the whole video. Button tooltips show shortcuts.
 
 ## Settings
 
@@ -75,6 +75,7 @@ To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
 | Space, Shift+Space | Play/stop edited recording, play all (trim) |
 | I, O | Cut before, cut after selection (trim) |
 | K | Keep the clicked removed part (trim) |
+| M | Mute or unmute video audio (trim) |
 | Backspace, Delete | Cut selected range (trim) |
 | Enter, Esc | Edit selected text, finish text or deselect (editor, hand tool) |
 

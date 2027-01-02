@@ -12,7 +12,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 struct Segment {
@@ -390,18 +390,18 @@ fn playback_args(path: &Path, size: Option<[u32; 2]>, has_audio: bool) -> Vec<St
     args
 }
 
-fn filter_graph(segments: &[Segment], has_video: bool, has_audio: bool) -> String {
+fn filter_graph(input: usize, segments: &[Segment], has_video: bool, has_audio: bool) -> String {
     let mut graph = String::new();
     for (index, segment) in segments.iter().enumerate() {
         if has_video {
             graph.push_str(&format!(
-                "[0:v:0]trim=start={:.6}:end={:.6},setpts=PTS-STARTPTS[v{index}];",
+                "[{input}:v:0]trim=start={:.6}:end={:.6},setpts=PTS-STARTPTS[v{index}];",
                 segment.start, segment.end
             ));
         }
         if has_audio {
             graph.push_str(&format!(
-                "[0:a:0]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS[a{index}];",
+                "[{input}:a:0]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS[a{index}];",
                 segment.start, segment.end
             ));
         }
@@ -453,34 +453,269 @@ fn encoder_args(format: &str, has_video: bool, has_audio: bool) -> Vec<String> {
     args
 }
 
-fn write_trim(source: &Path, segments: &[Segment], output: &Path) -> Result<()> {
-    ensure!(!segments.is_empty(), "nothing to keep");
-    let (has_video, has_audio) = probe_streams(source)?;
-    let format = output.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let graph = filter_graph(segments, has_video, has_audio);
+const KEY_TOLERANCE: f64 = 0.002;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VideoPiece {
+    range: Segment,
+    copy: bool,
+}
+
+struct WorkDir(PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn work_dir() -> Result<WorkDir> {
+    let base = runtime_dir()?;
+    std::fs::create_dir_all(&base).with_context(|| format!("cannot create {}", base.display()))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0..100 {
+        let path = base.join(format!(
+            "trim-work-{}-{stamp}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(WorkDir(path)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot create {}", path.display()));
+            }
+        }
+    }
+    bail!("cannot create trim work folder")
+}
+
+fn concat_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn keyframe_times(file: &Path) -> Result<Vec<f64>> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags",
+            "-of", "csv=p=0",
+        ])
+        .arg(file)
+        .output()
+        .context("cannot run ffprobe")?;
+    ensure!(
+        output.status.success(),
+        "cannot read video keyframes: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let mut times = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.trim().split(',');
+        let time = fields.next().and_then(|value| value.parse::<f64>().ok());
+        let flags = fields.next().unwrap_or("");
+        if flags.contains('K')
+            && let Some(time) = time
+            && time.is_finite()
+            && time >= -KEY_TOLERANCE
+        {
+            times.push(time.max(0.));
+        }
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    times.dedup_by(|a, b| (*a - *b).abs() <= KEY_TOLERANCE);
+    Ok(times)
+}
+
+fn plan_video_pieces(segments: &[Segment], duration: f64, keyframes: &[f64]) -> Vec<VideoPiece> {
+    let mut pieces = Vec::new();
+    for segment in segments {
+        let (start, end) = (segment.start, segment.end);
+        if end - start <= Segment::MIN {
+            continue;
+        }
+        let start_key = keyframes
+            .iter()
+            .copied()
+            .find(|&key| (key - start).abs() <= KEY_TOLERANCE)
+            .or_else(|| {
+                keyframes
+                    .iter()
+                    .copied()
+                    .find(|&key| key > start + KEY_TOLERANCE)
+            });
+        let end_key = if (duration - end).abs() <= KEY_TOLERANCE {
+            Some(duration)
+        } else if keyframes.iter().any(|&key| (key - end).abs() <= KEY_TOLERANCE) {
+            Some(end)
+        } else {
+            keyframes
+                .iter()
+                .rev()
+                .copied()
+                .find(|&key| key < end - KEY_TOLERANCE)
+        };
+        match (start_key, end_key) {
+            (Some(copy_start), Some(copy_end)) if copy_start < copy_end - KEY_TOLERANCE => {
+                if start < copy_start - KEY_TOLERANCE {
+                    pieces.push(VideoPiece {
+                        range: Segment { start, end: copy_start },
+                        copy: false,
+                    });
+                }
+                pieces.push(VideoPiece {
+                    range: Segment { start: copy_start, end: copy_end },
+                    copy: true,
+                });
+                if copy_end < end - KEY_TOLERANCE {
+                    pieces.push(VideoPiece {
+                        range: Segment { start: copy_end, end },
+                        copy: false,
+                    });
+                }
+            }
+            _ => pieces.push(VideoPiece { range: *segment, copy: false }),
+        }
+    }
+    pieces
+}
+
+fn run_ffmpeg(command: &mut Command) -> Result<()> {
+    let output = command.output().context("cannot run ffmpeg")?;
+    if !output.status.success() {
+        bail!("ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
+fn write_full(
+    source: &Path,
+    segments: &[Segment],
+    muted: bool,
+    has_video: bool,
+    has_audio: bool,
+    format: &str,
+    output: &Path,
+) -> Result<()> {
+    let keep_audio = has_audio && !(muted && has_video);
+    let graph = filter_graph(0, segments, has_video, keep_audio);
     let mut command = Command::new("ffmpeg");
-    command.args(["-v", "error", "-y", "-i"]).arg(source).args(["-filter_complex", &graph]);
+    command
+        .args(["-v", "error", "-y", "-i"])
+        .arg(source)
+        .args(["-filter_complex", &graph]);
     if has_video {
         command.args(["-map", "[v]"]);
     }
-    if has_audio {
+    if keep_audio {
         command.args(["-map", "[a]"]);
     }
-    command.args(encoder_args(&format, has_video, has_audio)).arg(output);
-    let output_result = command.output().context("cannot run ffmpeg");
-    let output_result = match output_result {
-        Ok(result) => result,
-        Err(error) => {
-            let _ = std::fs::remove_file(output);
-            return Err(error);
+    command
+        .args(encoder_args(format, has_video, keep_audio))
+        .arg(output);
+    run_ffmpeg(&mut command)
+}
+
+fn write_smart_video(
+    source: &Path,
+    segments: &[Segment],
+    muted: bool,
+    has_audio: bool,
+    format: &str,
+    output: &Path,
+    pieces: &[VideoPiece],
+) -> Result<()> {
+    let work = work_dir()?;
+    let dir = &work.0;
+    let mut piece_paths = Vec::with_capacity(pieces.len());
+    for (index, piece) in pieces.iter().enumerate() {
+        let path = dir.join(format!("piece-{index}.{format}"));
+        let mut command = Command::new("ffmpeg");
+        command
+            .args(["-v", "error", "-y", "-ss"])
+            .arg(format!("{:.6}", piece.range.start))
+            .arg("-i")
+            .arg(source)
+            .arg("-t")
+            .arg(format!("{:.6}", piece.range.end - piece.range.start))
+            .args(["-map", "0:v:0", "-an"]);
+        if piece.copy {
+            command.args(["-c:v", "copy", "-avoid_negative_ts", "make_zero"]);
+        } else {
+            command.args(encoder_args(format, true, false));
         }
-    };
-    if !output_result.status.success() {
-        let message = String::from_utf8_lossy(&output_result.stderr);
-        let _ = std::fs::remove_file(output);
-        bail!("ffmpeg failed: {}", message.trim());
+        command.arg(&path);
+        run_ffmpeg(&mut command)?;
+        piece_paths.push(path);
     }
-    Ok(())
+    let list = dir.join("pieces.txt");
+    let mut text = String::new();
+    for path in &piece_paths {
+        text.push_str(&format!("file {}\n", concat_quote(path)));
+    }
+    std::fs::write(&list, text).with_context(|| format!("cannot write {}", list.display()))?;
+    let video = dir.join(format!("video.{format}"));
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list)
+        .args(["-map", "0:v:0", "-c:v", "copy", "-an"])
+        .arg(&video);
+    run_ffmpeg(&mut command)?;
+    if has_audio && !muted {
+        let graph = filter_graph(1, segments, false, true);
+        let mut command = Command::new("ffmpeg");
+        command
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&video)
+            .arg("-i")
+            .arg(source)
+            .args([
+                "-filter_complex",
+                &graph,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[a]",
+                "-c:v",
+                "copy",
+            ])
+            .args(encoder_args(format, false, true))
+            .arg(output);
+        run_ffmpeg(&mut command)
+    } else {
+        std::fs::copy(&video, output)
+            .map(|_| ())
+            .with_context(|| format!("cannot write {}", output.display()))
+    }
+}
+
+fn write_trim(source: &Path, segments: &[Segment], muted: bool, output: &Path) -> Result<()> {
+    ensure!(!segments.is_empty(), "nothing to keep");
+    let result = (|| -> Result<()> {
+        let (has_video, has_audio) = probe_streams(source)?;
+        let format = output
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if has_video {
+            let duration = probe_duration(source)?;
+            let keyframes = keyframe_times(source)?;
+            let pieces = plan_video_pieces(segments, duration, &keyframes);
+            if pieces.iter().any(|piece| piece.copy) {
+                return write_smart_video(
+                    source, segments, muted, has_audio, &format, output, &pieces,
+                );
+            }
+        }
+        write_full(source, segments, muted, has_video, has_audio, &format, output)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(output);
+    }
+    result
 }
 
 fn probe_duration(file: &Path) -> Result<f64> {
@@ -542,6 +777,7 @@ struct Trim {
     focus: FocusHandle,
     source: PathBuf,
     kind: String,
+    muted: bool,
     duration: f64,
     segments: Vec<Segment>,
     history: Vec<Vec<Segment>>,
@@ -615,6 +851,7 @@ impl Trim {
             focus: cx.focus_handle(),
             source,
             kind,
+            muted: false,
             duration,
             segments: vec![Segment { start: 0., end: duration }],
             history: Vec::new(),
@@ -862,7 +1099,7 @@ impl Trim {
 
     fn play_path(&mut self, path: &Path, label: &'static str, cx: &mut Context<Self>) {
         self.stop_playback();
-        let args = playback_args(path, self.preview_size, self.has_audio);
+        let args = playback_args(path, self.preview_size, self.has_audio && !self.muted);
         let mut command = Command::new("gst-launch-1.0");
         command
             .args(args)
@@ -948,6 +1185,7 @@ impl Trim {
         };
         let source = self.source.clone();
         let segments = self.segments.clone();
+        let muted = self.muted;
         let target = output.clone();
         self.busy = Some("Preparing preview…");
         self.stop_playback();
@@ -956,7 +1194,7 @@ impl Trim {
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { write_trim(&source, &segments, &target).map(|_| target) })
+                .spawn(async move { write_trim(&source, &segments, muted, &target).map(|_| target) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy = None;
@@ -982,6 +1220,16 @@ impl Trim {
         cx.notify();
     }
 
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.kind != "video" || !self.has_audio {
+            return;
+        }
+        self.muted = !self.muted;
+        self.invalidate_preview();
+        self.error = None;
+        cx.notify();
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() || !self.modified() {
             return;
@@ -997,6 +1245,7 @@ impl Trim {
         self.stop_playback();
         let source = self.source.clone();
         let segments = self.segments.clone();
+        let muted = self.muted;
         let preview = self.preview.clone();
         let target = output.clone();
         let handle = window.window_handle();
@@ -1011,7 +1260,7 @@ impl Trim {
                         Some(preview) => std::fs::copy(&preview, &target)
                             .map(|_| ())
                             .with_context(|| format!("cannot write {}", target.display())),
-                        None => write_trim(&source, &segments, &target),
+                        None => write_trim(&source, &segments, muted, &target),
                     };
                     if result.is_err() {
                         let _ = std::fs::remove_file(&target);
@@ -1404,6 +1653,7 @@ impl Trim {
                 "i" => self.cut_before_selection(cx),
                 "o" => self.cut_after_selection(cx),
                 "k" => self.keep_selected_removed(cx),
+                "m" => self.toggle_mute(cx),
                 "delete" | "backspace" => self.cut_selection(cx),
                 _ => return,
             }
@@ -1654,6 +1904,15 @@ impl Render for Trim {
             icon_button("keep", "Keep removed part [K]", true)
                 .on_click(cx.listener(|this, _, _, cx| this.keep_selected_removed(cx)))
         });
+        let mute = (self.kind == "video" && self.has_audio).then(|| {
+            let (icon, tip) = if self.muted {
+                ("mute", "Unmute audio [M]")
+            } else {
+                ("sound", "Mute audio [M]")
+            };
+            icon_button(icon, tip, self.muted)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
+        });
         let undo = {
             let mut b = icon_button("undo", "Undo [Ctrl+Z]", false);
             if self.history.is_empty() || !editable {
@@ -1785,6 +2044,7 @@ impl Render for Trim {
                             .child(play_all)
                             .when_some(play_edited, |row, button| row.child(button))
                             .when_some(stop, |row, stop| row.child(stop))
+                            .when_some(mute, |row, mute| row.child(mute))
                             .child(div().flex_1())
                             .child(cut_before)
                             .child(cut_selection)
@@ -1801,9 +2061,10 @@ impl Render for Trim {
 #[cfg(test)]
 mod tests {
     use super::{
-        PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, Segment, cut_after, cut_before, cut_range, drag_boundary,
-        edited_duration, edited_to_source, format_time, is_full, move_part, playback_args, preview_size,
-        probe_duration, timeline_parts, unique_output, write_trim,
+        PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, Segment, VideoPiece, cut_after, cut_before, cut_range,
+        drag_boundary, edited_duration, edited_to_source, format_time, is_full, move_part,
+        plan_video_pieces, playback_args, preview_size, probe_duration, probe_streams, timeline_parts,
+        unique_output, write_trim,
     };
     use std::path::Path;
     use std::process::Command;
@@ -1988,11 +2249,19 @@ mod tests {
         .enumerate()
         {
             let output = dir.join(format!("trimmed-{index}.mp4"));
-            write_trim(&source, &segments, &output).unwrap();
+            write_trim(&source, &segments, false, &output).unwrap();
             assert!((58..=62).contains(&video_frames(&output)), "video frames for {segments:?}");
             let audio = audio_seconds(&output);
             assert!((1.9..=2.1).contains(&audio), "audio {audio}s for {segments:?}");
         }
+        let mixed = dir.join("mixed.mp4");
+        write_trim(&source, &[seg(1., 4.)], false, &mixed).unwrap();
+        assert_eq!(video_frames(&mixed), 90);
+        assert!((2.9..=3.1).contains(&audio_seconds(&mixed)));
+        let muted = dir.join("muted.mp4");
+        write_trim(&source, &[seg(0., 4.)], true, &muted).unwrap();
+        assert_eq!(video_frames(&muted), 120);
+        assert_eq!(probe_streams(&muted).unwrap(), (true, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2002,11 +2271,15 @@ mod tests {
         let source = dir.join("source clip.webm");
         make_video(&source, "webm");
         let output = dir.join("trimmed.webm");
-        write_trim(&source, &[seg(0., 1.), seg(3., 4.)], &output).unwrap();
+        write_trim(&source, &[seg(0., 1.), seg(3., 4.)], false, &output).unwrap();
         let frames = video_frames(&output);
         assert!((58..=62).contains(&frames), "video frames {frames}");
         let audio = audio_seconds(&output);
         assert!((1.85..=2.15).contains(&audio), "audio {audio}s");
+        let mixed = dir.join("mixed.webm");
+        write_trim(&source, &[seg(1., 4.)], false, &mixed).unwrap();
+        assert_eq!(video_frames(&mixed), 90);
+        assert!((2.85..=3.15).contains(&audio_seconds(&mixed)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2031,10 +2304,37 @@ mod tests {
         .enumerate()
         {
             let output = dir.join(format!("trimmed-{index}.flac"));
-            write_trim(&source, &segments, &output).unwrap();
+            write_trim(&source, &segments, false, &output).unwrap();
             let duration = probe_duration(&output).unwrap();
             assert!((duration - 2.).abs() < 0.01, "duration {duration} for {segments:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_cut_plans_copy_interior_gops() {
+        let keys = [0., 2., 4., 6., 8.];
+        assert_eq!(
+            plan_video_pieces(&[seg(1., 7.)], 8., &keys),
+            vec![
+                VideoPiece { range: seg(1., 2.), copy: false },
+                VideoPiece { range: seg(2., 6.), copy: true },
+                VideoPiece { range: seg(6., 7.), copy: false },
+            ]
+        );
+        assert_eq!(
+            plan_video_pieces(&[seg(0., 2.), seg(6., 8.)], 8., &keys),
+            vec![
+                VideoPiece { range: seg(0., 2.), copy: true },
+                VideoPiece { range: seg(6., 8.), copy: true },
+            ]
+        );
+        assert_eq!(
+            plan_video_pieces(&[seg(1., 2.), seg(6., 7.)], 8., &keys),
+            vec![
+                VideoPiece { range: seg(1., 2.), copy: false },
+                VideoPiece { range: seg(6., 7.), copy: false },
+            ]
+        );
     }
 }
