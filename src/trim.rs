@@ -1,4 +1,4 @@
-//! Trim saved video or audio recordings without re-encoding the kept media.
+//! Trim saved video or audio recordings with exact cuts.
 
 use crate::editor::TEMP_FOLDER;
 use crate::ui::*;
@@ -6,6 +6,8 @@ use crate::{emit, emit_saved, has_extension};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{prelude::*, *};
 use serde_json::json;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -74,119 +76,116 @@ fn is_full(segments: &[Segment], duration: f64) -> bool {
     segments.len() == 1 && (segments[0].start - 0.).abs() < 1e-4 && (segments[0].end - duration).abs() < 1e-4
 }
 
-fn concat_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
-}
-
-fn playlist(file: &Path, segments: &[Segment]) -> String {
-    let mut text = String::new();
-    for segment in segments {
-        text.push_str(&format!(
-            "file {}\ninpoint {:.6}\noutpoint {:.6}\n",
-            concat_quote(file),
-            segment.start,
-            segment.end
-        ));
-    }
-    text
-}
-
-fn stream_codec(file: &Path, stream: &str) -> Option<String> {
+fn probe_streams(file: &Path) -> Result<(bool, bool)> {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", stream, "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1"])
+        .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "default=nw=1:nk=1"])
         .arg(file)
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .context("cannot run ffprobe")?;
+    ensure!(
+        output.status.success(),
+        "cannot read recording: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut video = false;
+    let mut audio = false;
+    for line in text.lines() {
+        match line.trim() {
+            "video" => video = true,
+            "audio" => audio = true,
+            _ => {}
+        }
     }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!name.is_empty()).then_some(name)
+    ensure!(video || audio, "recording has no video or audio");
+    Ok((video, audio))
 }
 
-fn keyframe_times(file: &Path) -> Vec<f64> {
-    let Ok(output) = Command::new("ffprobe")
-        .args([
-            "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
-            "-show_entries", "frame=best_effort_timestamp_time", "-of", "default=nw=1:nk=1",
-        ])
-        .arg(file)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+fn filter_graph(segments: &[Segment], has_video: bool, has_audio: bool) -> String {
+    let mut graph = String::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if has_video {
+            graph.push_str(&format!(
+                "[0:v:0]trim=start={:.6}:end={:.6},setpts=PTS-STARTPTS[v{index}];",
+                segment.start, segment.end
+            ));
+        }
+        if has_audio {
+            graph.push_str(&format!(
+                "[0:a:0]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS[a{index}];",
+                segment.start, segment.end
+            ));
+        }
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse::<f64>().ok())
-        .filter(|time| time.is_finite())
-        .collect()
+    for index in 0..segments.len() {
+        if has_video {
+            graph.push_str(&format!("[v{index}]"));
+        }
+        if has_audio {
+            graph.push_str(&format!("[a{index}]"));
+        }
+    }
+    let count = segments.len();
+    match (has_video, has_audio) {
+        (true, true) => graph.push_str(&format!("concat=n={count}:v=1:a=1[v][a]")),
+        (true, false) => graph.push_str(&format!("concat=n={count}:v=1:a=0[v]")),
+        (false, true) => graph.push_str(&format!("concat=n={count}:v=0:a=1[a]")),
+        (false, false) => unreachable!("probe_streams rejects empty recordings"),
+    }
+    graph
 }
 
-fn needs_reencode(source: &Path, segments: &[Segment], duration: f64) -> bool {
-    let keys = keyframe_times(source);
-    if keys.is_empty() {
-        return false;
-    }
-    let tolerance = 0.06;
-    let near_key = |time: f64| keys.iter().any(|key| (key - time).abs() <= tolerance);
-    segments.iter().any(|segment| {
-        let start_ok = segment.start <= tolerance || near_key(segment.start);
-        let end_ok = (segment.end - duration).abs() <= tolerance || near_key(segment.end);
-        !start_ok || !end_ok
-    })
-}
-
-fn reencode_args(source: &Path, format: &str) -> Vec<String> {
-    let video = stream_codec(source, "v:0").unwrap_or_default();
+fn encoder_args(format: &str, has_video: bool, has_audio: bool) -> Vec<String> {
     let mut args = Vec::new();
-    if video == "vp9" || format == "webm" {
-        args.extend(
-            ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-deadline", "good", "-cpu-used", "2", "-pix_fmt", "yuv420p"]
-                .map(String::from),
-        );
-    } else {
-        args.extend(
-            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
-                .map(String::from),
-        );
-    }
-    if stream_codec(source, "a:0").is_some() {
-        let audio = if format == "webm" || format == "mkv" {
-            ["-c:a", "libopus", "-b:a", "160k"]
+    if has_video {
+        if format == "webm" {
+            args.extend(
+                ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-deadline", "good", "-cpu-used", "2", "-pix_fmt", "yuv420p"]
+                    .map(String::from),
+            );
         } else {
-            ["-c:a", "aac", "-b:a", "192k"]
+            args.extend(
+                ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
+                    .map(String::from),
+            );
+        }
+    }
+    if has_audio {
+        let audio = match format {
+            "flac" => vec!["-c:a", "flac"],
+            "mp3" => vec!["-c:a", "libmp3lame", "-q:a", "2"],
+            "opus" => vec!["-c:a", "libopus", "-b:a", "160k"],
+            "wav" => vec!["-c:a", "pcm_s16le"],
+            "webm" | "mkv" => vec!["-c:a", "libopus", "-b:a", "160k"],
+            _ => vec!["-c:a", "aac", "-b:a", "192k"],
         };
-        args.extend(audio.map(String::from));
+        args.extend(audio.into_iter().map(String::from));
     }
     args
 }
 
-fn write_trim(source: &Path, segments: &[Segment], duration: f64, output: &Path) -> Result<()> {
-    let list_path = runtime_dir()?.join(format!("trim-{}.txt", std::process::id()));
-    std::fs::create_dir_all(runtime_dir()?)?;
-    std::fs::write(&list_path, playlist(source, segments))
-        .with_context(|| format!("cannot write {}", list_path.display()))?;
+fn write_trim(source: &Path, segments: &[Segment], output: &Path) -> Result<()> {
+    ensure!(!segments.is_empty(), "nothing to keep");
+    let (has_video, has_audio) = probe_streams(source)?;
     let format = output.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let codec = if format == "flac" {
-        vec!["-c:a".into(), "flac".into()]
-    } else if needs_reencode(source, segments, duration) {
-        reencode_args(source, &format)
-    } else {
-        vec!["-c".into(), "copy".into()]
+    let graph = filter_graph(segments, has_video, has_audio);
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error", "-y", "-i"]).arg(source).args(["-filter_complex", &graph]);
+    if has_video {
+        command.args(["-map", "[v]"]);
+    }
+    if has_audio {
+        command.args(["-map", "[a]"]);
+    }
+    command.args(encoder_args(&format, has_video, has_audio)).arg(output);
+    let output_result = command.output().context("cannot run ffmpeg");
+    let output_result = match output_result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = std::fs::remove_file(output);
+            return Err(error);
+        }
     };
-    let result = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
-        .arg(&list_path)
-        .args(["-map", "0"])
-        .args(&codec)
-        .arg(output)
-        .output()
-        .context("cannot run ffmpeg");
-    let _ = std::fs::remove_file(&list_path);
-    let output_result = result?;
     if !output_result.status.success() {
         let message = String::from_utf8_lossy(&output_result.stderr);
         let _ = std::fs::remove_file(output);
@@ -227,13 +226,20 @@ fn unique_output(source: &Path) -> Result<PathBuf> {
     let parent = source.parent().context("recording has no folder")?;
     let stem = source.file_stem().and_then(|stem| stem.to_str()).context("recording has no name")?;
     let ext = source.extension().and_then(|ext| ext.to_str()).context("recording has no format")?;
-    let mut path = parent.join(format!("{stem} trimmed.{ext}"));
-    let mut n = 1;
-    while path.exists() {
-        path = parent.join(format!("{stem} trimmed-{n}.{ext}"));
-        n += 1;
+    let mut n = 0;
+    loop {
+        let name = if n == 0 {
+            format!("{stem} trimmed.{ext}")
+        } else {
+            format!("{stem} trimmed-{n}.{ext}")
+        };
+        let path = parent.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => n += 1,
+            Err(error) => return Err(error).with_context(|| format!("cannot create {}", path.display())),
+        }
     }
-    Ok(path)
 }
 
 fn format_time(seconds: f64) -> String {
@@ -278,6 +284,8 @@ pub fn run(file: PathBuf, kind: String) -> Result<()> {
         let kind = kind.clone();
         let opened = cx.open_window(options, move |window, cx| {
             let trim = cx.new(|cx| Trim::new(source, kind, duration, cx));
+            let entity = trim.clone();
+            window.on_window_should_close(cx, move |_, cx| entity.read(cx).busy.is_none());
             window.focus(&trim.read(cx).focus.clone(), cx);
             trim
         });
@@ -460,7 +468,6 @@ impl Trim {
         };
         let source = self.source.clone();
         let segments = self.segments.clone();
-        let duration = self.duration;
         let target = output.clone();
         self.busy = Some("Preparing preview…");
         self.stop_playback();
@@ -469,7 +476,7 @@ impl Trim {
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { write_trim(&source, &segments, duration, &target).map(|_| target) })
+                .spawn(async move { write_trim(&source, &segments, &target).map(|_| target) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy = None;
@@ -509,7 +516,6 @@ impl Trim {
         self.stop_playback();
         let source = self.source.clone();
         let segments = self.segments.clone();
-        let duration = self.duration;
         let preview = self.preview.clone();
         let target = output.clone();
         let handle = window.window_handle();
@@ -524,7 +530,7 @@ impl Trim {
                         Some(preview) => std::fs::copy(&preview, &target)
                             .map(|_| ())
                             .with_context(|| format!("cannot write {}", target.display())),
-                        None => write_trim(&source, &segments, duration, &target),
+                        None => write_trim(&source, &segments, &target),
                     };
                     if result.is_err() {
                         let _ = std::fs::remove_file(&target);
@@ -599,11 +605,15 @@ impl Trim {
         }
     }
 
+    fn close(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        if self.busy.is_none() {
+            window.remove_window();
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
-            if event.keystroke.key.as_str() == "escape" {
-                window.remove_window();
-            }
+            cx.stop_propagation();
             return;
         }
         if event.keystroke.modifiers.control {
@@ -772,7 +782,7 @@ impl Render for Trim {
                     .child(div().flex_1())
                     .child(no_drag(undo))
                     .child(no_drag(save))
-                    .child(no_drag(icon_button("close", "Close", false)).on_click(|_, window, _| window.remove_window())),
+                    .child(no_drag(icon_button("close", "Close", false)).on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))),
             )
             .child(
                 div()
@@ -832,7 +842,7 @@ impl Render for Trim {
 #[cfg(test)]
 mod tests {
     use super::{
-        Segment, cut_after, cut_before, cut_range, format_time, is_full, playlist, probe_duration,
+        Segment, cut_after, cut_before, cut_range, format_time, is_full, probe_duration, unique_output,
         write_trim,
     };
     use std::path::Path;
@@ -854,11 +864,17 @@ mod tests {
     }
 
     #[test]
-    fn playlist_quotes_paths_and_orders_segments() {
-        let text = playlist(Path::new("/tmp/a'b.mp4"), &[seg(0., 2.), seg(4., 6.)]);
-        assert!(text.contains("file '/tmp/a'\\''b.mp4'"));
-        assert_eq!(text.matches("inpoint").count(), 2);
-        assert!(text.contains("inpoint 4.000000\noutpoint 6.000000"));
+    fn output_names_are_reserved() {
+        let dir = std::env::temp_dir().join(format!("trim-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("clip.mp4");
+        std::fs::write(&source, b"").unwrap();
+        let first = unique_output(&source).unwrap();
+        let second = unique_output(&source).unwrap();
+        assert_eq!(first, dir.join("clip trimmed.mp4"));
+        assert_eq!(second, dir.join("clip trimmed-1.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -874,24 +890,118 @@ mod tests {
         assert_eq!(format_time(9.94), "0:09.9");
     }
 
-    #[test]
-    fn reencodes_video_when_cut_is_off_keyframe() {
-        let dir = std::env::temp_dir().join(format!("trim-keyframe-{}", std::process::id()));
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("trim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_video(path: &Path, format: &str) {
+        let mut command = Command::new("ffmpeg");
+        command.args([
+            "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-ac", "2", "-t", "4",
+        ]);
+        if format == "webm" {
+            command.args([
+                "-c:v", "libvpx-vp9", "-g", "60", "-b:v", "200k", "-deadline", "realtime",
+                "-cpu-used", "8", "-c:a", "libopus", "-b:a", "96k",
+            ]);
+        } else {
+            command.args([
+                "-c:v", "libx264", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                "-c:a", "aac", "-b:a", "128k",
+            ]);
+        }
+        assert!(command.arg(path).status().unwrap().success());
+    }
+
+    fn video_frames(path: &Path) -> usize {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v", "error", "-select_streams", "v:0", "-count_frames",
+                "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).trim().parse().unwrap()
+    }
+
+    fn audio_seconds(path: &Path) -> f64 {
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout.len() as f64 / (2. * 48000.)
+    }
+
+    #[test]
+    fn mp4_cuts_have_exact_video_and_audio() {
+        let dir = temp_dir("mp4");
         let source = dir.join("source clip.mp4");
+        make_video(&source, "mp4");
+        for (index, segments) in [
+            vec![seg(1., 3.)],
+            vec![seg(2., 4.)],
+            vec![seg(0., 1.), seg(3., 4.)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = dir.join(format!("trimmed-{index}.mp4"));
+            write_trim(&source, &segments, &output).unwrap();
+            assert!((58..=62).contains(&video_frames(&output)), "video frames for {segments:?}");
+            let audio = audio_seconds(&output);
+            assert!((1.9..=2.1).contains(&audio), "audio {audio}s for {segments:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webm_cuts_have_exact_video_and_audio() {
+        let dir = temp_dir("webm");
+        let source = dir.join("source clip.webm");
+        make_video(&source, "webm");
+        let output = dir.join("trimmed.webm");
+        write_trim(&source, &[seg(0., 1.), seg(3., 4.)], &output).unwrap();
+        let frames = video_frames(&output);
+        assert!((58..=62).contains(&frames), "video frames {frames}");
+        let audio = audio_seconds(&output);
+        assert!((1.85..=2.15).contains(&audio), "audio {audio}s");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flac_cuts_are_sample_exact() {
+        let dir = temp_dir("flac");
+        let source = dir.join("source.flac");
         let status = Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30"])
-            .args(["-t", "4", "-c:v", "libx264", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0"])
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=48000", "-ac", "2", "-t", "4", "-c:a", "flac",
+            ])
             .arg(&source)
             .status()
             .unwrap();
         assert!(status.success());
-        let output = dir.join("trimmed.mp4");
-        let segments = [seg(0., 1.), seg(2.5, 4.)];
-        write_trim(&source, &segments, 4., &output).unwrap();
-        let duration = probe_duration(&output).unwrap();
-        assert!((2.25..=2.75).contains(&duration), "duration {duration}");
+        for (index, segments) in [
+            vec![seg(1., 3.)],
+            vec![seg(0., 1.), seg(3., 4.)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = dir.join(format!("trimmed-{index}.flac"));
+            write_trim(&source, &segments, &output).unwrap();
+            let duration = probe_duration(&output).unwrap();
+            assert!((duration - 2.).abs() < 0.01, "duration {duration} for {segments:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

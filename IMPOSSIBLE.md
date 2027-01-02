@@ -105,18 +105,21 @@ These failures already happened and looked like unrelated bugs at first.
   selection in the saved screenshot; leaving it hidden flashes the overlay away
   for the whole encode.
 
-## Trimming recordings must keep the source quality
+## Trimming recordings must cut exactly
 
-- Trimmed video/audio is written with ffmpeg's concat demuxer. Stream-copy
-  (`-c copy`) is only exact when every cut boundary lands on a video keyframe
-  (or file start/end); non-keyframe cuts silently keep removed frames and break
-  timestamps. Detect keyframes with ffprobe and re-encode the output when any
-  boundary is off a keyframe. FLAC stream copy with concat keeps the original
-  duration metadata (a 6 s file stayed 6 s), so re-encode FLAC losslessly with
-  `-c:a flac`.
+- Do not trim with ffmpeg's concat demuxer `inpoint`/`outpoint`. Stream-copy
+  snaps to keyframes and keeps removed media; re-encoding that concat output
+  still keeps removed audio and video (keeping 2–8 s of 8 s produced all 8 s).
+  Use `-filter_complex` with `trim`/`atrim` per segment, `setpts`/`asetpts`,
+  and the `concat` filter. Video is re-encoded at high quality (H.264 CRF 18 or
+  VP9 CRF 24), while FLAC and WAV stay lossless. FLAC cut on frame boundaries
+  gives the wrong duration even when lossless, so `atrim` is required.
 - `ffmpeg`, `ffprobe` and `gst-play-1.0` are required for the trim editor and
   playback preview. Keep the runtime preview file under the private runtime
-  folder and remove it when edits change or the editor closes.
-- Trigger: replacing the keyframe check with unconditional `-c copy`, or
-  copying FLAC segments through the concat demuxer without setting the FLAC
-  encoder.
+  folder and remove it when edits change or the editor closes. Reserve output
+  names with `create_new` so two trim windows cannot overwrite each other.
+- Background preview and save work must block closing the window; otherwise the
+  process exits while ffmpeg keeps writing an orphaned preview or partial file.
+- Trigger: replacing the trim/atrim filters with concat demuxer `inpoint` or
+  `-c copy`, removing the busy close guard, or choosing output names with a
+  plain `exists()` check.

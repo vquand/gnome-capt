@@ -28,7 +28,7 @@ Written in Rust with GPUI.
 
 *Record sound only, from the system or one app. The live preview button keeps the desktop visible while you choose the source.*
 
-- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. Select a range on the timeline to cut the beginning, end, or middle, replay the original or edited version, then save. Keyframe-aligned cuts copy without re-encoding; other video cuts are re-encoded at high quality, and FLAC stays lossless.
+- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. Select a range on the timeline to cut the beginning, end, or middle, replay the original or edited version, then save. Cuts use ffmpeg trim filters and concat so video and audio boundaries are exact; video is re-encoded at high quality, and FLAC/WAV stay lossless.
 
 ## Settings
 
