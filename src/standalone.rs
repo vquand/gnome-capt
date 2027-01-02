@@ -99,7 +99,11 @@ pub fn notify(kind: &str, text: &str) -> Result<()> {
             &file_name,
             &["default", "View", "files", "Open in Files", "view", "View", "annotate", "Annotate"],
         ),
-        _ => ("Recording saved", &file_name, &["default", "View", "files", "Open in Files", "view", "View"]),
+        _ => (
+            "Recording saved",
+            &file_name,
+            &["default", "View", "files", "Open in Files", "view", "View", "trim", "Edit"],
+        ),
     };
     let hints = HashMap::from([("desktop-entry", Value::from("gnome-capt"))]);
     // The server may read the body as markup.
@@ -126,6 +130,7 @@ pub fn notify(kind: &str, text: &str) -> Result<()> {
                 }
                 match action.as_str() {
                     "annotate" => become_command(&["annotate", text]),
+                    "trim" => become_command(&["trim", text, kind]),
                     "files" => {
                         let name = "org.freedesktop.FileManager1";
                         let uri = url_of(text);

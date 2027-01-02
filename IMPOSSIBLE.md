@@ -104,3 +104,15 @@ These failures already happened and looked like unrelated bugs at first.
   then restore it before writing the PNG. Leaving it visible puts the panel and
   selection in the saved screenshot; leaving it hidden flashes the overlay away
   for the whole encode.
+
+## Trimming recordings must keep the source quality
+
+- Trimmed video/audio is written with ffmpeg's concat demuxer and `-c copy` so
+  video and lossy audio are not re-encoded. FLAC stream copy with concat keeps
+  the original duration metadata (a 6 s file stayed 6 s), so re-encode FLAC
+  losslessly with `-c:a flac`.
+- `ffmpeg`, `ffprobe` and `gst-play-1.0` are required for the trim editor and
+  playback preview. Keep the runtime preview file under the private runtime
+  folder and remove it when edits change or the editor closes.
+- Trigger: replacing `-c copy` with re-encoding for all formats, or copying FLAC
+  segments through the concat demuxer without setting the FLAC encoder.

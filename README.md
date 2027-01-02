@@ -28,6 +28,8 @@ Written in Rust with GPUI.
 
 *Record sound only, from the system or one app. The live preview button keeps the desktop visible while you choose the source.*
 
+- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. Select a range on the timeline to cut the beginning, end, or middle, replay the original or edited version, then save. Kept parts are copied without re-encoding (except FLAC, which stays lossless).
+
 ## Settings
 
 ![Settings window with screenshot, video and audio options](docs/screenshots/settings.webp)
@@ -38,7 +40,7 @@ Written in Rust with GPUI.
 
 ## Install
 
-Needs GNOME 51 on Wayland, Rust, PipeWire with `pipewire-pulse`, and GStreamer with its base, good, bad, ugly, libav and PipeWire plugins. The installer checks for `gst-launch-1.0`, `pactl`, `pw-dump` and `pw-link`.
+Needs GNOME 51 on Wayland, Rust, PipeWire with `pipewire-pulse`, GStreamer with its base, good, bad, ugly, libav and PipeWire plugins, and ffmpeg for trimming recordings. The installer checks for `gst-launch-1.0`, `gst-play-1.0`, `pactl`, `pw-dump`, `pw-link`, `ffmpeg` and `ffprobe`.
 
 ```sh
 ./install.sh
@@ -68,7 +70,8 @@ To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
 | V | Switch between screenshot, video recording and audio recording |
 | P | Show the pointer |
 | Esc | Cancel |
-| Ctrl+Z, Ctrl+Shift+Z, Ctrl+S | Undo, redo, save (editor) |
+| Ctrl+Z, Ctrl+Shift+Z, Ctrl+S | Undo, redo, save (editor or trim) |
+| Space, Backspace | Play edited recording, cut selected range (trim) |
 | Enter, Esc | Edit selected text, finish text or deselect (editor, hand tool) |
 
 The Print key does nothing while the capture screen or the editor is open.

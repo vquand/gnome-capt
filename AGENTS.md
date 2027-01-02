@@ -22,10 +22,11 @@ The shell uses the old extension until login but the new program at once. New pr
 | `src/overlay.rs` | The full-screen picker: a frozen picture for screenshots, the live desktop for video |
 | `src/editor.rs` | Annotation tools, floating controls and copy |
 | `src/draw.rs` | Shapes, effects and rendering; preview and saved files share `render` |
-| `src/record.rs` | Recording: Mutter ScreenCast (screen, area or window), PipeWire, `gst-launch-1.0` |
-| `src/standalone.rs` | What the extension would do, for when it is missing |
-| `src/apps.rs` | Names and icons of apps that play sound |
-| `src/config.rs`, `src/settings.rs` | Saved settings and their window |
+| `src/record.rs` | Recording: Mutter ScreenCast, PipeWire, `gst-launch-1.0` |
+| `src/trim.rs` | Trim saved video/audio: cut ranges, replay, save |
+| `src/standalone.rs` | The extension's job when it is missing |
+| `src/apps.rs` | Names and icons of playing apps |
+| `src/config.rs`, `src/settings.rs` | Saved settings, settings window |
 | `src/ui.rs` | Shared icons, buttons and window options |
 | `extension/extension.js` | Print key, frozen screen, window placement, recording controls, notifications, clipboard |
 

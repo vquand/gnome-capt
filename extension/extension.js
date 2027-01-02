@@ -104,7 +104,6 @@ class Run {
         this.discarded = false;
         this._window = null;
         this._monitor = null;
-        this._pointerScale = null;
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE,
         });
@@ -193,9 +192,6 @@ class Run {
         if (pointerContent) {
             writing.push(writePng(pointerContent, 1, `${this.folder}/pointer.png`));
             pointer = {x: pointerAt.x - monitor.x, y: pointerAt.y - monitor.y, scale: pointerScale};
-            this._pointerScale = pointerScale;
-        } else {
-            this._pointerScale = null;
         }
         await Promise.all(writing);
         this._send({
@@ -325,13 +321,6 @@ class Run {
         this._stdin.write_all(`${JSON.stringify(message)}\n`, null);
     }
 
-    _pointerInfo(monitor) {
-        if (this._pointerScale === null)
-            return null;
-        const [x, y] = global.get_pointer();
-        return {x: x - monitor[0], y: y - monitor[1], scale: this._pointerScale};
-    }
-
     _readLine() {
         this._stdout.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, result) => {
             let line;
@@ -368,12 +357,18 @@ class Run {
                 }
                 if (this.killed || this._finished)
                     return;
-                const [content, scale] = shot;
+                const [content, scale, pointerContent, pointerAt, pointerScale] = shot;
                 const [x, y, width, height] = message.monitor;
                 const file = `${this.folder}/fresh.png`;
                 await writePng(content, scale, file,
                     x * scale, y * scale, width * scale, height * scale);
-                this._send({file, pointer: this._pointerInfo(message.monitor)});
+                let pointer = null;
+                if (pointerContent) {
+                    const pointerFile = `${this.folder}/fresh-pointer.png`;
+                    await writePng(pointerContent, 1, pointerFile);
+                    pointer = {file: pointerFile, x: pointerAt.x - x, y: pointerAt.y - y, scale: pointerScale};
+                }
+                this._send({file, scale, pointer});
             } catch (e) {
                 this._send({error: e.message});
             }
@@ -404,11 +399,24 @@ class Run {
                         throw new Error('Window is gone');
                     const buffer = actor.metaWindow.get_buffer_rect();
                     const monitor = this._monitor;
+                    const [, , pointerContent, pointerAt, pointerScale] =
+                        await new Shell.Screenshot().screenshot_stage_to_content();
+                    let pointer = null;
+                    if (pointerContent) {
+                        const pointerFile = `${this.folder}/window-pointer.png`;
+                        await writePng(pointerContent, 1, pointerFile);
+                        pointer = {
+                            file: pointerFile,
+                            x: pointerAt.x - monitor.x,
+                            y: pointerAt.y - monitor.y,
+                            scale: pointerScale,
+                        };
+                    }
                     entry = {
                         content: actor.paint_to_content(null),
                         scale: actor.get_resource_scale(),
                         origin: [buffer.x - monitor.x, buffer.y - monitor.y],
-                        pointer: this._pointerInfo(monitor),
+                        pointer,
                     };
                 } else {
                     entry = this._windows.get(message.id);
@@ -417,7 +425,7 @@ class Run {
                 }
                 const file = `${this.folder}/window.png`;
                 await writePng(entry.content, entry.scale, file);
-                this._send({file, origin: entry.origin, pointer: entry.pointer ?? null});
+                this._send({file, origin: entry.origin, scale: entry.scale, pointer: entry.pointer ?? null});
             } catch (e) {
                 this._send({error: e.message});
             }
@@ -633,8 +641,12 @@ export default class GnomeCaptExtension extends Extension {
         const height = this._island.get_preferred_height(-1)[1];
         const {monitors, currentMonitor} = Main.layoutManager;
         const home = rect
-            ? monitors.find(m => rect[0] >= m.x && rect[0] < m.x + m.width &&
-                rect[1] >= m.y && rect[1] < m.y + m.height) ?? currentMonitor
+            ? monitors.find(m => {
+                const centerX = rect[0] + rect[2] / 2;
+                const centerY = rect[1] + rect[3] / 2;
+                return centerX >= m.x && centerX < m.x + m.width &&
+                    centerY >= m.y && centerY < m.y + m.height;
+            }) ?? currentMonitor
             : currentMonitor;
         const corners = [home, ...monitors.filter(m => m !== home)].flatMap(monitor => {
             const area = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
@@ -678,6 +690,8 @@ export default class GnomeCaptExtension extends Extension {
         ];
         if (kind === 'image')
             actions.push(['Annotate', () => this._run(['annotate', path])]);
+        else
+            actions.push(['Edit', () => this._run(['trim', path, kind])]);
         const title = kind === 'image' ? 'Screenshot saved' : 'Recording saved';
         this.notify(title, file.get_basename(), actions, view);
     }

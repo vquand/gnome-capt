@@ -18,6 +18,8 @@ struct Pointer {
     x: f32,
     y: f32,
     scale: f32,
+    #[serde(default)]
+    file: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -225,7 +227,7 @@ fn request_screen(file: String) -> Result<(RgbaImage, Arc<RenderImage>)> {
     Ok(screen_picture(open_image(&file)?))
 }
 
-fn capture_now(monitor: [i32; 4]) -> Result<(RgbaImage, Option<Pointer>)> {
+fn capture_now(monitor: [i32; 4]) -> Result<(RgbaImage, f32, Option<Pointer>)> {
     let _guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
     emit(json!({"event": "capture", "monitor": monitor}));
     #[derive(Deserialize)]
@@ -233,13 +235,14 @@ fn capture_now(monitor: [i32; 4]) -> Result<(RgbaImage, Option<Pointer>)> {
         file: Option<PathBuf>,
         error: Option<String>,
         pointer: Option<Pointer>,
+        scale: Option<f32>,
     }
     let answer: Answer = serde_json::from_str(&read_line()?).context("cannot capture this screen")?;
     if let Some(error) = answer.error {
         anyhow::bail!("{error}");
     }
     let file = answer.file.context("the extension did not send a screenshot")?;
-    Ok((open_image(&file)?, answer.pointer))
+    Ok((open_image(&file)?, answer.scale.unwrap_or(1.), answer.pointer))
 }
 
 fn load() -> Result<Loaded> {
@@ -608,6 +611,20 @@ impl Overlay {
         cx.notify();
     }
 
+    fn load_pointer_image(&self, pointer: Option<&Pointer>, scale: f32) -> Option<RgbaImage> {
+        let pointer = pointer?;
+        if let Some(file) = &pointer.file {
+            let image = open_image(file).ok()?;
+            let size = |length: u32| {
+                ((length as f32 * pointer.scale * scale).round() as u32).max(1)
+            };
+            let (width, height) = (size(image.width()), size(image.height()));
+            Some(image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle))
+        } else {
+            self.pointer.as_ref().map(|(image, _)| image.clone())
+        }
+    }
+
     fn take_picture(&mut self) -> Result<RgbaImage> {
         if let Some(index) = self.other_index() {
             let other = &self.others[index];
@@ -617,15 +634,17 @@ impl Overlay {
             anyhow::ensure!(other.picture.is_some(), "this screen is still loading");
         }
         let live = self.live();
-        let scale = self.desktop.scale;
-        let pointer = self.pointer.as_ref().filter(|_| self.show_pointer);
-        let with_pointer = |mut image: RgbaImage, origin: [f32; 2], at: Option<&Pointer>| {
-            if let (Some((picture, _)), Some(at)) = (pointer, at) {
+        let show_pointer = self.show_pointer;
+        let draw_pointer = |image: &mut RgbaImage,
+                            origin: [f32; 2],
+                            at: Option<&Pointer>,
+                            pointer_image: Option<&RgbaImage>,
+                            scale: f32| {
+            if let (Some(pointer_image), Some(at)) = (pointer_image, at) {
                 let x = ((at.x - origin[0]) * scale).round() as i64;
                 let y = ((at.y - origin[1]) * scale).round() as i64;
-                image::imageops::overlay(&mut image, picture, x, y);
+                image::imageops::overlay(image, pointer_image, x, y);
             }
-            image
         };
         if self.pick == Pick::Window {
             let target = &self.desktop.windows[self.window.context("no window selected")?];
@@ -640,6 +659,7 @@ impl Overlay {
                 origin: Option<[f32; 2]>,
                 error: Option<String>,
                 pointer: Option<Pointer>,
+                scale: Option<f32>,
             }
             let answer: Answer = serde_json::from_str(&line).context("cannot capture this window")?;
             if let Some(error) = answer.error {
@@ -647,25 +667,40 @@ impl Overlay {
             }
             let file = answer.file.context("the extension did not send this window")?;
             let origin = answer.origin.context("the extension did not send the window position")?;
-            let at = answer.pointer.as_ref().or(self.desktop.pointer.as_ref());
-            return Ok(with_pointer(open_image(&file)?, origin, at));
+            let at = if live {
+                answer.pointer.as_ref()
+            } else {
+                answer.pointer.as_ref().or(self.desktop.pointer.as_ref())
+            };
+            let scale = answer.scale.unwrap_or(self.desktop.scale);
+            let pointer_image = show_pointer.then(|| self.load_pointer_image(at, scale)).flatten();
+            let mut image = open_image(&file)?;
+            draw_pointer(&mut image, origin, at, pointer_image.as_ref(), scale);
+            return Ok(image);
         }
         if live && let Some(index) = self.other_index() {
             let monitor = self.others[index].desktop.monitor;
-            let (image, pointer) = capture_now(monitor)?;
-            return Ok(with_pointer(image, [0., 0.], pointer.as_ref()));
+            let (mut image, scale, pointer) = capture_now(monitor)?;
+            let pointer_image = show_pointer.then(|| self.load_pointer_image(pointer.as_ref(), scale)).flatten();
+            draw_pointer(&mut image, [0., 0.], pointer.as_ref(), pointer_image.as_ref(), scale);
+            return Ok(image);
         }
         if !live && let Some((_, image, _)) = self.other_screen() {
             return Ok(image.clone());
         }
         let area = self.selection().context("nothing selected")?;
-        let rect = [area.left(), area.top(), area.size.width, area.size.height].map(|v| f32::from(v) * scale);
+        let rect = [area.left(), area.top(), area.size.width, area.size.height].map(f32::from);
         if live {
-            let (image, pointer) = capture_now(self.desktop.monitor)?;
-            let at = pointer.as_ref().or(self.desktop.pointer.as_ref());
-            return Ok(draw::crop_image(&with_pointer(image, [0., 0.], at), rect));
+            let (mut image, scale, pointer) = capture_now(self.desktop.monitor)?;
+            let pointer_image = show_pointer.then(|| self.load_pointer_image(pointer.as_ref(), scale)).flatten();
+            draw_pointer(&mut image, [0., 0.], pointer.as_ref(), pointer_image.as_ref(), scale);
+            return Ok(draw::crop_image(&image, rect.map(|value| value * scale)));
         }
-        Ok(draw::crop_image(&with_pointer(self.image.clone(), [0., 0.], self.desktop.pointer.as_ref()), rect))
+        let scale = self.desktop.scale;
+        let mut image = self.image.clone();
+        let pointer_image = show_pointer.then(|| self.load_pointer_image(self.desktop.pointer.as_ref(), scale)).flatten();
+        draw_pointer(&mut image, [0., 0.], self.desktop.pointer.as_ref(), pointer_image.as_ref(), scale);
+        Ok(draw::crop_image(&image, rect.map(|value| value * scale)))
     }
 
     fn capture(&mut self, annotate: bool, window: &mut Window, _: &mut Context<Self>) {
@@ -1040,10 +1075,11 @@ impl Overlay {
             Mode::Audio => self.audio_live,
             Mode::Video => false,
         };
-        let tip = if active {
-            "Live preview: capture on click"
-        } else {
-            "Live preview: frozen on open"
+        let tip = match (self.mode, active) {
+            (Mode::Audio, true) => "Live preview: desktop stays live",
+            (Mode::Audio, false) => "Live preview: desktop frozen on open",
+            (_, true) => "Live preview: capture on click",
+            (_, false) => "Live preview: frozen on open",
         };
         button("live-preview", active)
             .size(px(32.))
