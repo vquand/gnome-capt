@@ -74,7 +74,14 @@ const ICONS: &[(&str, &str)] = &[
     ("blur", "<circle cx='5.5' cy='8' r='3.5'/><circle cx='10.5' cy='8' r='3.5'/>"),
     ("undo", "<path d='M5 3L2 6l3 3M2 6h8a3.5 3.5 0 0 1 0 7H6'/>"),
     ("redo", "<path d='M11 3l3 3-3 3M14 6H6a3.5 3.5 0 0 0 0 7h4'/>"),
-];
+    ("play", "<path d='M5 3l8 5-8 5z'/>"),
+    ("play-all", "<path d='M3 3v10M6 3.5l7 4.5-7 4.5z'/>"),
+    ("stop", "<rect x='3' y='3' width='10' height='10' rx='1.5' fill='#fff'/>"),
+    ("save", "<path d='M3 2.5h8l2 2v9H3zM5.5 2.5v4h4v-4M5.5 13V9h5v4'/>"),
+    ("cut-before", "<path d='M3 2v12'/><rect x='6' y='4' width='7' height='8' rx='1' fill='#fff'/>"),
+    ("cut-selection", "<circle cx='4' cy='5' r='2'/><circle cx='4' cy='11' r='2'/><path d='M5.5 6l8 4.5M5.5 10l8-4.5'/>"),
+    ("cut-after", "<rect x='3' y='4' width='7' height='8' rx='1' fill='#fff'/><path d='M13 2v12'/>"),
+    ("keep", "<path d='M8 3v10M3 8h10'/>"),];
 
 pub struct Assets;
 

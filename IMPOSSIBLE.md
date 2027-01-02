@@ -110,20 +110,50 @@ These failures already happened and looked like unrelated bugs at first.
 - Do not trim with ffmpeg's concat demuxer `inpoint`/`outpoint`. Stream-copy
   snaps to keyframes and keeps removed media; re-encoding that concat output
   still keeps removed audio and video (keeping 2–8 s of 8 s produced all 8 s).
-  Use `-filter_complex` with `trim`/`atrim` per segment, `setpts`/`asetpts`,
-  and the `concat` filter. Video is re-encoded at high quality (H.264 CRF 18 or
-  VP9 CRF 24), while FLAC and WAV stay lossless. FLAC cut on frame boundaries
-  gives the wrong duration even when lossless, so `atrim` is required.
-- `ffmpeg`, `ffprobe` and `gst-play-1.0` are required for the trim editor and
-  playback preview. Keep the runtime preview file under the private runtime
-  folder and remove it when edits change or the editor closes. Reserve output
-  names with `create_new` so two trim windows cannot overwrite each other.
+  For video, split each kept segment into GOP-aligned interior pieces copied
+  with `-c:v copy` and partial boundary GOPs re-encoded locally (H.264 CRF 18
+  or VP9 CRF 24). Probe keyframes with packet flags (`K`); `-skip_frame nokey`
+  misreports VP9. Restrict copying to matching codec/profile/pixel format
+  (H.264 High yuv420p in MP4/MKV, VP9 Profile 0 yuv420p in WebM). Stream copy
+  can include the next keyframe or shift B-frame timestamps, so cap each piece
+  with `-frames:v` from source packet PTS and verify copied pieces and the
+  concat output are frame-exact; otherwise fall back to full `trim`/`atrim` +
+  `concat` re-encode. Sources with any non-identity display matrix (rotation
+  or mirror) always use full re-encode because copied pieces retain metadata
+  while re-encoded pieces bake it into pixels. Rebuild audio with `-filter_complex`
+  `atrim`/`asetpts` + `concat` so audio cuts stay exact. FLAC and WAV stay
+  lossless. Muted video omits audio from output and playback. Keep trim work
+  files in a private folder on the output filesystem, not tmpfs, and remove
+  stale `.gnome-capt-trim-<dead-pid>-*` folders before starting work.
+- **Playback stays in the trim window:** do not spawn `gst-play-1.0`, which
+  opens a separate player window. `gst-launch-1.0` decodes video to raw RGBA
+  through `fdsink fd=1 sync=true`; the Rust thread reads fixed-size frames and
+  GPUI paints them in the same window, while `autoaudiosink` plays sound. Keep
+  `sync=true` so video follows the audio clock, and use `video/x-raw` caps so
+  `decodebin` links the video branch rather than the audio branch. Put
+  `videoconvert ! videoflip ! videoconvert` before scaling, with explicit
+  direction from the full ffprobe display matrix (`90l`, `90r`, `180`, `horiz`,
+  `vert`, `ul-lr`, `ur-ll`), because Matroska/WebM demuxing drops
+  `image-orientation` metadata and `videoflip` rejects some decoder pixel
+  formats before conversion. Edited previews are already oriented, so play
+  them with `identity`. Play through a safe symlink
+  in the private runtime folder because `gst-launch` parses file names; ignore
+  `attached_pic` cover art when probing video. The video playback clock starts
+  at the first frame; audio-only playback omits `-q` and starts the clock when
+  `gst-launch` reports PLAYING or a new clock.
+- `ffmpeg` and `ffprobe` are required for trimming; `gst-launch-1.0` and the
+  GStreamer base/good plugins are required for embedded playback. Keep the
+  preview file and its work folder in a private cache folder on disk, not
+  tmpfs, and remove the preview when edits change or the editor closes. Remove
+  stale `trim-preview-<dead-pid>.*` files when creating a new preview. Reserve
+  output names with `create_new` so two trim windows cannot overwrite each
+  other.
 - Background preview and save work must block closing the window; otherwise the
   process exits while ffmpeg keeps writing an orphaned preview or partial file.
 - **Trim tests need real ffmpeg:** the integration tests spawn `ffmpeg` and
   `ffprobe` to test exact cuts across MP4, WebM and FLAC; they cannot be pure
   Rust tests. The CI workflow must install the `ffmpeg` package, or the tests
   fail with `NotFound` before testing anything.
-- Trigger: replacing the trim/atrim filters with concat demuxer `inpoint` or
-  `-c copy`, removing the busy close guard, choosing output names with a plain
-  `exists()` check, or dropping `ffmpeg` from the CI system packages.
+- Trigger: replacing selective GOP copying with full re-encode or concat
+  demuxer `inpoint`, removing the busy close guard, choosing output names with
+  a plain `exists()` check, or dropping `ffmpeg` from the CI system packages.

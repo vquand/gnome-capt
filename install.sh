@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 uuid=gnome-capt@vquand
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 
-for program in gst-launch-1.0 gst-play-1.0 pactl pw-dump pw-link ffmpeg ffprobe; do
+for program in gst-launch-1.0 pactl pw-dump pw-link ffmpeg ffprobe; do
     command -v "$program" >/dev/null || { echo "Missing program: $program" >&2; exit 1; }
 done
 for element in pipewiresrc pulsesrc x264enc vp9enc avenc_aac opusenc lamemp3enc flacenc mp4mux; do

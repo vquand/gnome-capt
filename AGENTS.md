@@ -23,7 +23,7 @@ The shell uses the old extension until login but the new program at once. New pr
 | `src/editor.rs` | Annotation tools, floating controls and copy |
 | `src/draw.rs` | Shapes, effects and rendering; preview and saved files share `render` |
 | `src/record.rs` | Recording: Mutter ScreenCast, PipeWire, `gst-launch-1.0` |
-| `src/trim.rs` | Trim saved video/audio: cut ranges, replay, save |
+| `src/trim.rs` | Trim saved video/audio: cut ranges, embedded playback, save |
 | `src/standalone.rs` | The extension's job when it is missing |
 | `src/apps.rs` | Names and icons of playing apps |
 | `src/config.rs`, `src/settings.rs` | Saved settings, settings window |
