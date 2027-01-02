@@ -120,6 +120,10 @@ These failures already happened and looked like unrelated bugs at first.
   names with `create_new` so two trim windows cannot overwrite each other.
 - Background preview and save work must block closing the window; otherwise the
   process exits while ffmpeg keeps writing an orphaned preview or partial file.
+- **Trim tests need real ffmpeg:** the integration tests spawn `ffmpeg` and
+  `ffprobe` to test exact cuts across MP4, WebM and FLAC; they cannot be pure
+  Rust tests. The CI workflow must install the `ffmpeg` package, or the tests
+  fail with `NotFound` before testing anything.
 - Trigger: replacing the trim/atrim filters with concat demuxer `inpoint` or
-  `-c copy`, removing the busy close guard, or choosing output names with a
-  plain `exists()` check.
+  `-c copy`, removing the busy close guard, choosing output names with a plain
+  `exists()` check, or dropping `ffmpeg` from the CI system packages.
