@@ -47,6 +47,26 @@ function findProgram() {
     return GLib.find_program_in_path('gnome-capt');
 }
 
+function programSignature(path) {
+    if (!path)
+        return '';
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'standard::size,time::modified,time::modified-usec,unix::inode,unix::device',
+            Gio.FileQueryInfoFlags.NONE, null);
+        return [
+            path,
+            info.get_attribute_as_string('standard::size'),
+            info.get_attribute_as_string('time::modified'),
+            info.get_attribute_as_string('time::modified-usec'),
+            info.get_attribute_as_string('unix::inode'),
+            info.get_attribute_as_string('unix::device'),
+        ].join('\0');
+    } catch {
+        return '';
+    }
+}
+
 async function writePng(content, scale, path, x = 0, y = 0, width = -1, height = -1) {
     const stream = Gio.File.new_for_path(path).replace(null, false, Gio.FileCreateFlags.PRIVATE, null);
     await Shell.Screenshot.composite_to_stream(
@@ -74,11 +94,14 @@ const INTERFACE = `
 class Run {
     constructor(owner, args) {
         this._owner = owner;
+        this.program = owner.program;
+        this.programSignature = programSignature(owner.program);
         this._windows = new Map();
         this._screens = new Map();
         this._preview = null;
         this._finished = false;
         this._overlayLock = false;
+        this.discarded = false;
         const launcher = new Gio.SubprocessLauncher({
             flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE,
         });
@@ -134,6 +157,7 @@ class Run {
                 title: window.title ?? '',
                 app: Shell.WindowTracker.get_default().get_window_app(window)?.get_name() ?? 'Window',
                 rect: [frame.x - monitor.x, frame.y - monitor.y, frame.width, frame.height],
+                buffer: [buffer.x - monitor.x, buffer.y - monitor.y, buffer.width, buffer.height],
             });
         }
 
@@ -171,7 +195,7 @@ class Run {
             dir: this.folder,
             monitor: [monitor.x, monitor.y, monitor.width, monitor.height],
             monitor_scale: global.display.get_monitor_scale(monitor.index),
-            scale, pointer, windows, video, recording, can_copy: true, lazy_screens: true,
+            scale, pointer, windows, video, recording, can_copy: true, can_live_video: true, lazy_screens: true,
             others: others.map(({source, ...other}) => other),
         });
     }
@@ -364,7 +388,14 @@ export default class GnomeCaptExtension extends Extension {
         this._runs ??= new Set();
         // Start GPUI before Print is pressed, like Shell's already-built capture controls.
         this.program = findProgram();
-        this._warmRun = this.program ? this._run(['capture']) : null;
+        this._warmRun = null;
+        if (this.program) {
+            try {
+                this._warmRun = this._run(['capture']);
+            } catch (e) {
+                logError(e, 'gnome-capt: cannot prewarm');
+            }
+        }
         // Both the Print key and the quick settings button call this method.
         const original = Main.screenshotUI.open;
         Main.screenshotUI.open = async mode => {
@@ -413,6 +444,15 @@ export default class GnomeCaptExtension extends Extension {
         this._starting = true;
         let run;
         try {
+            const program = findProgram();
+            const signature = programSignature(program);
+            if (this._warmRun &&
+                (this._warmRun.program !== program || this._warmRun.programSignature !== signature)) {
+                this._warmRun.discarded = true;
+                this._warmRun.kill();
+                this._warmRun = null;
+            }
+            this.program = program;
             run = this._warmRun ?? this._run(['capture']);
             this._warmRun = null;
             await run.sendDesktop(video, !!this._recording);
@@ -442,8 +482,13 @@ export default class GnomeCaptExtension extends Extension {
         if (this._recording === run)
             this._removeControls();
         // A broken pre-started process must not start an endless sequence of new ones.
-        if (this._service && !wasWarm && !this._warmRun)
-            this._warmRun = this._run(['capture']);
+        if (this._service && !wasWarm && !run.discarded && !this._warmRun) {
+            try {
+                this._warmRun = this._run(['capture']);
+            } catch (e) {
+                logError(e, 'gnome-capt: cannot prewarm');
+            }
+        }
     }
 
     recordingStarted(run, rect) {

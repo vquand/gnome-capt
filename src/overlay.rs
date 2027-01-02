@@ -26,6 +26,9 @@ struct Target {
     title: String,
     app: String,
     rect: [f32; 4],
+    /// Captured buffer rectangle, including client-side shadows.
+    #[serde(default)]
+    buffer: Option<[f32; 4]>,
 }
 
 /// What the extension sends once the desktop is frozen. Positions are logical
@@ -47,6 +50,9 @@ pub struct Desktop {
     /// Whether the extension can copy. An older one stays loaded until the next login.
     #[serde(default)]
     can_copy: bool,
+    /// The extension inhibits unredirect, so a transparent video overlay is safe.
+    #[serde(default)]
+    can_live_video: bool,
     /// The other monitors, with a picture of each in `dir`.
     #[serde(default)]
     others: Vec<Other>,
@@ -113,7 +119,7 @@ struct Drag {
 impl Desktop {
     /// What is known without the extension: no windows and no pointer.
     pub fn plain(dir: PathBuf, monitor: [i32; 4], scale: f32) -> Self {
-        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, others: Vec::new(), lazy_screens: false }
+        Self { dir, monitor, scale, monitor_scale: None, pointer: None, windows: Vec::new(), video: false, recording: false, can_copy: false, can_live_video: false, others: Vec::new(), lazy_screens: false }
     }
 }
 
@@ -654,9 +660,11 @@ impl Overlay {
     }
 
     fn record(&mut self) {
-        let video = if self.pick == Pick::Window {
+        let video = if self.mode == Mode::Audio {
+            None
+        } else if self.pick == Pick::Window {
             self.window.and_then(|index| self.desktop.windows.get(index)).map(|target| {
-                let [x, y, w, h] = target.rect;
+                let [bx, by, bw, bh] = target.buffer.unwrap_or(target.rect);
                 let desktop = &self.desktop;
                 let scale = self
                     .other_index()
@@ -665,9 +673,9 @@ impl Overlay {
                     .unwrap_or(desktop.scale);
                 let round = |value: f32| value.round() as i32;
                 let even = |length: i32| (length & !1).max(2);
-                let (w, h) = (even(round(w)), even(round(h)));
+                let (w, h) = (even(round(bw)), even(round(bh)));
                 Area {
-                    rect: [desktop.monitor[0] + round(x), desktop.monitor[1] + round(y), w, h],
+                    rect: [desktop.monitor[0] + round(bx), desktop.monitor[1] + round(by), w, h],
                     pixels: [w, h].map(|length| (length as f32 * scale).round() as u32),
                     pointer: self.show_pointer,
                     window: Some(target.id),
@@ -1062,7 +1070,7 @@ impl Overlay {
             }
             return;
         }
-        if self.mode != Mode::Video {
+        if self.mode != Mode::Video || !self.desktop.can_live_video {
             let _ = window.paint_image(bounds, bounds, Corners::default(), self.picture.clone(), 0, false);
             if let (true, Some((image, picture)), Some(at)) =
                 (self.show_pointer, &self.pointer, &self.desktop.pointer)
@@ -1254,15 +1262,24 @@ mod tests {
         )
         .unwrap();
         assert!(!old.lazy_screens);
+        assert!(!old.can_live_video);
 
         let new: Desktop = serde_json::from_str(
             r#"{"dir":"capture","monitor":[0,0,100,100],"scale":1,"pointer":null,
-                "windows":[],"video":false,"recording":false,"can_copy":true,"lazy_screens":true,
+                "windows":[],"video":false,"recording":false,"can_copy":true,"can_live_video":true,"lazy_screens":true,
                 "others":[{"monitor":[100,0,100,100],"monitor_scale":1,"file":"screen-1.png"}]}"#,
         )
         .unwrap();
         assert!(new.lazy_screens);
+        assert!(new.can_live_video);
         assert_eq!(new.others.len(), 1);
+
+        let target: super::Target = serde_json::from_str(
+            r#"{"id":1,"title":"Window","app":"App","rect":[1,2,3,4],
+                "buffer":[-5,-6,13,14]}"#,
+        )
+        .unwrap();
+        assert_eq!(target.buffer, Some([-5., -6., 13., 14.]));
     }
 
     fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {

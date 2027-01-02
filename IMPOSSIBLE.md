@@ -17,6 +17,9 @@ These failures already happened and looked like unrelated bugs at first.
   `Run.sendDesktop` calls `global.compositor.disable_unredirect()` and the
   overlay lock is released on `unmanaging` or process exit. Recording controls
   keep their own disable/enable pair.
+- **Fallback:** the extension announces `can_live_video` in the desktop message.
+  Only skip painting the frozen picture when that flag is true. Old extensions
+  and standalone mode leave it false and keep the frozen overlay.
 - **Never:** pair `disable_unredirect`/`enable_unredirect` loosely. Mutter
   refcounts the calls and warns when unbalanced.
 - **Trigger:** removing the lock, changing window transparency/decorations, or
@@ -43,8 +46,15 @@ These failures already happened and looked like unrelated bugs at first.
   moving the UI into Shell.
 - Prewarming one process costs about 23 MB RSS (about 20 MB PSS) after nine idle
   minutes on 2027-01-02. Do not multiply it with extra hidden windows.
+- **Stale prewarm:** after `install.sh` replaces the executable, an existing
+  prewarmed process still runs the old file (and `become_command` keeps using
+  `/proc/self/exe`). Record the program path and file signature (size, mtime,
+  inode, device) when prewarming; discard and replace the process if they change.
+- **Best effort:** spawning the prewarm process must not abort extension enable
+  or skip notification/cleanup in `finished()`. Catch and log spawn failures.
 - **Trigger:** micro-optimizing the prewarm path without removing PNG encoding
-  or moving the UI into Shell.
+  or moving the UI into Shell, or prewarming without checking for a replaced
+  binary.
 
 ## Old extension code stays loaded until login
 
@@ -62,8 +72,14 @@ These failures already happened and looked like unrelated bugs at first.
   `src/record.rs` passes the window ID in `Area.window`.
 - A fixed `RecordArea` stops following a window when it moves or resizes.
 - Keep the window/app selector visible in video mode; it is not Image-only.
-- **Trigger:** restoring the selector but recording the window rectangle, or
-  using `RecordArea` for window jobs.
+- **Buffer size:** `get_frame_rect()` excludes client-side shadows, while the
+  window stream captures the whole surface buffer (`get_buffer_rect()`). Send
+  buffer dimensions for window jobs and use `videoscale add-borders=true` so
+  resizing does not stretch the recording.
+- **Audio mode:** selecting a window then switching to audio-only must still
+  produce `video: None`; never let the window branch create a video job.
+- **Trigger:** restoring the selector but recording the window rectangle, using
+  `RecordArea` for window jobs, or sizing window video from frame dimensions.
 
 ## Headless Shell cannot prove physical display output
 
