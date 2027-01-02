@@ -118,9 +118,9 @@ These failures already happened and looked like unrelated bugs at first.
   can include the next keyframe or shift B-frame timestamps, so cap each piece
   with `-frames:v` from source packet PTS and verify copied pieces and the
   concat output are frame-exact; otherwise fall back to full `trim`/`atrim` +
-  `concat` re-encode. Sources with nonzero rotation metadata always use full
-  re-encode because copied pieces retain rotation metadata while re-encoded
-  pieces bake it into pixels. Rebuild audio with `-filter_complex`
+  `concat` re-encode. Sources with any non-identity display matrix (rotation
+  or mirror) always use full re-encode because copied pieces retain metadata
+  while re-encoded pieces bake it into pixels. Rebuild audio with `-filter_complex`
   `atrim`/`asetpts` + `concat` so audio cuts stay exact. FLAC and WAV stay
   lossless. Muted video omits audio from output and playback. Keep trim work
   files in a private folder on the output filesystem, not tmpfs, and remove
@@ -132,10 +132,11 @@ These failures already happened and looked like unrelated bugs at first.
   `sync=true` so video follows the audio clock, and use `video/x-raw` caps so
   `decodebin` links the video branch rather than the audio branch. Put
   `videoconvert ! videoflip ! videoconvert` before scaling, with explicit
-  direction from ffprobe rotation (`90` -> `90l`, `270` -> `90r`), because
-  Matroska/WebM demuxing drops `image-orientation` metadata and `videoflip`
-  rejects some decoder pixel formats before conversion. Edited previews are
-  already rotated, so play them with rotation 0. Play through a safe symlink
+  direction from the full ffprobe display matrix (`90l`, `90r`, `180`, `horiz`,
+  `vert`, `ul-lr`, `ur-ll`), because Matroska/WebM demuxing drops
+  `image-orientation` metadata and `videoflip` rejects some decoder pixel
+  formats before conversion. Edited previews are already oriented, so play
+  them with `identity`. Play through a safe symlink
   in the private runtime folder because `gst-launch` parses file names; ignore
   `attached_pic` cover art when probing video. The video playback clock starts
   at the first frame; audio-only playback omits `-q` and starts the clock when
