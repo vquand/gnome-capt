@@ -107,12 +107,16 @@ These failures already happened and looked like unrelated bugs at first.
 
 ## Trimming recordings must keep the source quality
 
-- Trimmed video/audio is written with ffmpeg's concat demuxer and `-c copy` so
-  video and lossy audio are not re-encoded. FLAC stream copy with concat keeps
-  the original duration metadata (a 6 s file stayed 6 s), so re-encode FLAC
-  losslessly with `-c:a flac`.
+- Trimmed video/audio is written with ffmpeg's concat demuxer. Stream-copy
+  (`-c copy`) is only exact when every cut boundary lands on a video keyframe
+  (or file start/end); non-keyframe cuts silently keep removed frames and break
+  timestamps. Detect keyframes with ffprobe and re-encode the output when any
+  boundary is off a keyframe. FLAC stream copy with concat keeps the original
+  duration metadata (a 6 s file stayed 6 s), so re-encode FLAC losslessly with
+  `-c:a flac`.
 - `ffmpeg`, `ffprobe` and `gst-play-1.0` are required for the trim editor and
   playback preview. Keep the runtime preview file under the private runtime
   folder and remove it when edits change or the editor closes.
-- Trigger: replacing `-c copy` with re-encoding for all formats, or copying FLAC
-  segments through the concat demuxer without setting the FLAC encoder.
+- Trigger: replacing the keyframe check with unconditional `-c copy`, or
+  copying FLAC segments through the concat demuxer without setting the FLAC
+  encoder.

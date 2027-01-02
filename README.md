@@ -28,7 +28,7 @@ Written in Rust with GPUI.
 
 *Record sound only, from the system or one app. The live preview button keeps the desktop visible while you choose the source.*
 
-- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. Select a range on the timeline to cut the beginning, end, or middle, replay the original or edited version, then save. Kept parts are copied without re-encoding (except FLAC, which stays lossless).
+- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. Select a range on the timeline to cut the beginning, end, or middle, replay the original or edited version, then save. Keyframe-aligned cuts copy without re-encoding; other video cuts are re-encoded at high quality, and FLAC stays lossless.
 
 ## Settings
 
@@ -70,7 +70,8 @@ To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
 | V | Switch between screenshot, video recording and audio recording |
 | P | Show the pointer |
 | Esc | Cancel |
-| Ctrl+Z, Ctrl+Shift+Z, Ctrl+S | Undo, redo, save (editor or trim) |
+| Ctrl+Z, Ctrl+S | Undo, save (editor or trim) |
+| Ctrl+Shift+Z | Redo (editor) |
 | Space, Backspace | Play edited recording, cut selected range (trim) |
 | Enter, Esc | Edit selected text, finish text or deselect (editor, hand tool) |
 

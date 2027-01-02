@@ -91,13 +91,92 @@ fn playlist(file: &Path, segments: &[Segment]) -> String {
     text
 }
 
-fn write_trim(source: &Path, segments: &[Segment], output: &Path) -> Result<()> {
+fn stream_codec(file: &Path, stream: &str) -> Option<String> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream, "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1"])
+        .arg(file)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn keyframe_times(file: &Path) -> Vec<f64> {
+    let Ok(output) = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
+            "-show_entries", "frame=best_effort_timestamp_time", "-of", "default=nw=1:nk=1",
+        ])
+        .arg(file)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<f64>().ok())
+        .filter(|time| time.is_finite())
+        .collect()
+}
+
+fn needs_reencode(source: &Path, segments: &[Segment], duration: f64) -> bool {
+    let keys = keyframe_times(source);
+    if keys.is_empty() {
+        return false;
+    }
+    let tolerance = 0.06;
+    let near_key = |time: f64| keys.iter().any(|key| (key - time).abs() <= tolerance);
+    segments.iter().any(|segment| {
+        let start_ok = segment.start <= tolerance || near_key(segment.start);
+        let end_ok = (segment.end - duration).abs() <= tolerance || near_key(segment.end);
+        !start_ok || !end_ok
+    })
+}
+
+fn reencode_args(source: &Path, format: &str) -> Vec<String> {
+    let video = stream_codec(source, "v:0").unwrap_or_default();
+    let mut args = Vec::new();
+    if video == "vp9" || format == "webm" {
+        args.extend(
+            ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-deadline", "good", "-cpu-used", "2", "-pix_fmt", "yuv420p"]
+                .map(String::from),
+        );
+    } else {
+        args.extend(
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
+                .map(String::from),
+        );
+    }
+    if stream_codec(source, "a:0").is_some() {
+        let audio = if format == "webm" || format == "mkv" {
+            ["-c:a", "libopus", "-b:a", "160k"]
+        } else {
+            ["-c:a", "aac", "-b:a", "192k"]
+        };
+        args.extend(audio.map(String::from));
+    }
+    args
+}
+
+fn write_trim(source: &Path, segments: &[Segment], duration: f64, output: &Path) -> Result<()> {
     let list_path = runtime_dir()?.join(format!("trim-{}.txt", std::process::id()));
     std::fs::create_dir_all(runtime_dir()?)?;
     std::fs::write(&list_path, playlist(source, segments))
         .with_context(|| format!("cannot write {}", list_path.display()))?;
     let format = output.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let codec = if format == "flac" { vec!["-c:a", "flac"] } else { vec!["-c", "copy"] };
+    let codec = if format == "flac" {
+        vec!["-c:a".into(), "flac".into()]
+    } else if needs_reencode(source, segments, duration) {
+        reencode_args(source, &format)
+    } else {
+        vec!["-c".into(), "copy".into()]
+    };
     let result = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list_path)
@@ -158,9 +237,10 @@ fn unique_output(source: &Path) -> Result<PathBuf> {
 }
 
 fn format_time(seconds: f64) -> String {
-    let seconds = seconds.max(0.);
-    let minutes = (seconds / 60.).floor() as u64;
-    format!("{minutes}:{:04.1}", seconds - minutes as f64 * 60.)
+    let tenths = (seconds.max(0.) * 10.).round() as u64;
+    let minutes = tenths / 600;
+    let rest = (tenths % 600) as f64 / 10.;
+    format!("{minutes}:{rest:04.1}")
 }
 
 struct Trim {
@@ -176,11 +256,14 @@ struct Trim {
     playback: Option<Child>,
     playing: Option<&'static str>,
     preview: Option<PathBuf>,
+    busy: Option<&'static str>,
     error: Option<String>,
 }
 
 pub fn run(file: PathBuf, kind: String) -> Result<()> {
     ensure!(kind == "video" || kind == "audio", "unknown recording kind {kind}");
+    let file = std::fs::canonicalize(&file)
+        .with_context(|| format!("cannot open {}", file.display()))?;
     let duration = probe_duration(&file)?;
     if has_extension() {
         emit(json!({"event": "annotating"}));
@@ -218,6 +301,7 @@ impl Trim {
             playback: None,
             playing: None,
             preview: None,
+            busy: None,
             error: None,
         }
     }
@@ -246,6 +330,9 @@ impl Trim {
     }
 
     fn apply_cut(&mut self, next: Vec<Segment>, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let next = merge(next);
         if next.is_empty() || next == self.segments {
             return;
@@ -258,6 +345,9 @@ impl Trim {
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let Some(previous) = self.history.pop() else {
             return;
         };
@@ -310,9 +400,12 @@ impl Trim {
                         let done = weak
                             .update(cx, |this, cx| {
                                 if let Some(child) = &mut this.playback {
-                                    if child.try_wait().ok().flatten().is_some() {
+                                    if let Ok(Some(status)) = child.try_wait() {
                                         this.playback = None;
                                         this.playing = None;
+                                        if !status.success() {
+                                            this.error = Some(format!("playback failed ({status})"));
+                                        }
                                         cx.notify();
                                         return true;
                                     }
@@ -338,11 +431,17 @@ impl Trim {
     }
 
     fn play_all(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         let source = self.source.clone();
         self.play_path(&source, "original", cx);
     }
 
     fn play_edited(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         if !self.modified() {
             self.play_all(cx);
             return;
@@ -359,22 +458,44 @@ impl Trim {
                 return;
             }
         };
-        if let Err(error) = write_trim(&self.source, &self.segments, &output) {
-            self.error = Some(format!("{error:#}"));
-            cx.notify();
-            return;
-        }
-        self.preview = Some(output);
-        self.play_edited(cx);
+        let source = self.source.clone();
+        let segments = self.segments.clone();
+        let duration = self.duration;
+        let target = output.clone();
+        self.busy = Some("Preparing preview…");
+        self.stop_playback();
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { write_trim(&source, &segments, duration, &target).map(|_| target) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(path) => {
+                        this.preview = Some(path);
+                        this.play_edited(cx);
+                    }
+                    Err(error) => this.error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         self.stop_playback();
         cx.notify();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.modified() {
+        if self.busy.is_some() || !self.modified() {
             return;
         }
         let output = match unique_output(&self.source) {
@@ -386,21 +507,54 @@ impl Trim {
             }
         };
         self.stop_playback();
-        let result = match &self.preview {
-            Some(preview) => std::fs::copy(preview, &output).map(|_| ()).with_context(|| format!("cannot write {}", output.display())),
-            None => write_trim(&self.source, &self.segments, &output),
-        };
-        match result {
-            Ok(()) => {
-                self.remove_preview();
-                emit_saved(&output, &self.kind);
-                window.remove_window();
+        let source = self.source.clone();
+        let segments = self.segments.clone();
+        let duration = self.duration;
+        let preview = self.preview.clone();
+        let target = output.clone();
+        let handle = window.window_handle();
+        self.busy = Some("Saving…");
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = match preview {
+                        Some(preview) => std::fs::copy(&preview, &target)
+                            .map(|_| ())
+                            .with_context(|| format!("cannot write {}", target.display())),
+                        None => write_trim(&source, &segments, duration, &target),
+                    };
+                    if result.is_err() {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    result
+                })
+                .await;
+            let saved = weak
+                .update(cx, |this, cx| {
+                    this.busy = None;
+                    match result {
+                        Ok(()) => {
+                            this.remove_preview();
+                            emit_saved(&output, &this.kind);
+                            cx.notify();
+                            true
+                        }
+                        Err(error) => {
+                            this.error = Some(format!("{error:#}"));
+                            cx.notify();
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if saved {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
-            Err(error) => {
-                self.error = Some(format!("{error:#}"));
-                cx.notify();
-            }
-        }
+        })
+        .detach();
     }
 
     fn time_at(&self, x: Pixels) -> f64 {
@@ -414,6 +568,9 @@ impl Trim {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
         window.focus(&self.focus, cx);
         if self.timeline.is_none_or(|bounds| !bounds.contains(&event.position)) {
             return;
@@ -443,6 +600,12 @@ impl Trim {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            if event.keystroke.key.as_str() == "escape" {
+                window.remove_window();
+            }
+            return;
+        }
         if event.keystroke.modifiers.control {
             match event.keystroke.key.as_str() {
                 "z" => self.undo(cx),
@@ -499,9 +662,10 @@ impl Drop for Trim {
 impl Render for Trim {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let modified = self.modified();
+        let editable = self.busy.is_none();
         let selection = self.selection;
-        let has_selection = selection.is_some();
-        let has_range = selection.is_some_and(|(start, end)| end - start > Segment::MIN);
+        let has_selection = selection.is_some() && editable;
+        let has_range = selection.is_some_and(|(start, end)| end - start > Segment::MIN) && editable;
         let file_name = self.source.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let info = match selection {
             Some((start, end)) => format!(
@@ -513,8 +677,9 @@ impl Render for Trim {
             None => format!("Duration {} · drag on the timeline to choose a cut", format_time(self.duration)),
         };
         let status = self
-            .error
-            .clone()
+            .busy
+            .map(str::to_string)
+            .or_else(|| self.error.clone())
             .or_else(|| self.playing.map(|label| format!("Playing {label}…")));
         let entity = cx.entity();
         let timeline = canvas(
@@ -558,17 +723,22 @@ impl Render for Trim {
         };
         let undo = {
             let mut b = icon_button("undo", "Undo cut", false);
-            if self.history.is_empty() {
+            if self.history.is_empty() || !editable {
                 b = b.opacity(0.4);
             } else {
                 b = b.on_click(cx.listener(|this, _, _, cx| this.undo(cx)));
             }
             b
         };
-        let save = button("trim-save", modified)
+        let mut save = button("trim-save", modified && editable)
             .px_4()
-            .child("Save")
-            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+            .child("Save");
+        if editable {
+            save = save.on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+        } else {
+            save = save.opacity(0.4);
+        }
+        let save = save;
         let playing = self.playback.is_some();
         let stop = if playing {
             Some(
@@ -618,7 +788,7 @@ impl Render for Trim {
                             .id("trim-timeline")
                             .h(px(84.))
                             .w_full()
-                            .cursor(CursorStyle::Crosshair)
+                            .cursor(if editable { CursorStyle::Crosshair } else { CursorStyle::Arrow })
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                             .child(timeline),
                     )
@@ -630,12 +800,14 @@ impl Render for Trim {
                             .child(
                                 button("play-all", false)
                                     .px_3()
+                                    .when(!editable, |b| b.opacity(0.4))
                                     .child("Play all")
                                     .on_click(cx.listener(|this, _, _, cx| this.play_all(cx))),
                             )
                             .child(
                                 button("play-edited", false)
                                     .px_3()
+                                    .when(!editable, |b| b.opacity(0.4))
                                     .child("Play edited")
                                     .on_click(cx.listener(|this, _, _, cx| this.play_edited(cx))),
                             )
@@ -659,8 +831,12 @@ impl Render for Trim {
 
 #[cfg(test)]
 mod tests {
-    use super::{Segment, cut_after, cut_before, cut_range, is_full, playlist};
+    use super::{
+        Segment, cut_after, cut_before, cut_range, format_time, is_full, playlist, probe_duration,
+        write_trim,
+    };
     use std::path::Path;
+    use std::process::Command;
 
     fn seg(start: f64, end: f64) -> Segment {
         Segment { start, end }
@@ -690,5 +866,32 @@ mod tests {
         assert!(is_full(&[seg(0., 12.)], 12.));
         assert!(!is_full(&[seg(0., 6.), seg(8., 12.)], 12.));
         assert!(!is_full(&[seg(1., 12.)], 12.));
+    }
+
+    #[test]
+    fn time_rounds_to_tenths_before_splitting_minutes() {
+        assert_eq!(format_time(59.96), "1:00.0");
+        assert_eq!(format_time(9.94), "0:09.9");
+    }
+
+    #[test]
+    fn reencodes_video_when_cut_is_off_keyframe() {
+        let dir = std::env::temp_dir().join(format!("trim-keyframe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source clip.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30"])
+            .args(["-t", "4", "-c:v", "libx264", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = dir.join("trimmed.mp4");
+        let segments = [seg(0., 1.), seg(2.5, 4.)];
+        write_trim(&source, &segments, 4., &output).unwrap();
+        let duration = probe_duration(&output).unwrap();
+        assert!((2.25..=2.75).contains(&duration), "duration {duration}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

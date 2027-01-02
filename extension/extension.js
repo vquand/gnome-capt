@@ -363,7 +363,7 @@ class Run {
                 await writePng(content, scale, file,
                     x * scale, y * scale, width * scale, height * scale);
                 let pointer = null;
-                if (pointerContent) {
+                if (message.pointer && pointerContent) {
                     const pointerFile = `${this.folder}/fresh-pointer.png`;
                     await writePng(pointerContent, 1, pointerFile);
                     pointer = {file: pointerFile, x: pointerAt.x - x, y: pointerAt.y - y, scale: pointerScale};
@@ -399,24 +399,32 @@ class Run {
                         throw new Error('Window is gone');
                     const buffer = actor.metaWindow.get_buffer_rect();
                     const monitor = this._monitor;
-                    const [, , pointerContent, pointerAt, pointerScale] =
-                        await new Shell.Screenshot().screenshot_stage_to_content();
                     let pointer = null;
-                    if (pointerContent) {
-                        const pointerFile = `${this.folder}/window-pointer.png`;
-                        await writePng(pointerContent, 1, pointerFile);
-                        pointer = {
-                            file: pointerFile,
-                            x: pointerAt.x - monitor.x,
-                            y: pointerAt.y - monitor.y,
-                            scale: pointerScale,
-                        };
+                    let pointerError = null;
+                    if (message.pointer) {
+                        try {
+                            const [, , pointerContent, pointerAt, pointerScale] =
+                                await new Shell.Screenshot().screenshot_stage_to_content();
+                            if (pointerContent) {
+                                const pointerFile = `${this.folder}/window-pointer.png`;
+                                await writePng(pointerContent, 1, pointerFile);
+                                pointer = {
+                                    file: pointerFile,
+                                    x: pointerAt.x - monitor.x,
+                                    y: pointerAt.y - monitor.y,
+                                    scale: pointerScale,
+                                };
+                            }
+                        } catch (e) {
+                            pointerError = e.message;
+                        }
                     }
                     entry = {
                         content: actor.paint_to_content(null),
                         scale: actor.get_resource_scale(),
                         origin: [buffer.x - monitor.x, buffer.y - monitor.y],
                         pointer,
+                        pointerError,
                     };
                 } else {
                     entry = this._windows.get(message.id);
@@ -425,7 +433,13 @@ class Run {
                 }
                 const file = `${this.folder}/window.png`;
                 await writePng(entry.content, entry.scale, file);
-                this._send({file, origin: entry.origin, scale: entry.scale, pointer: entry.pointer ?? null});
+                this._send({
+                    file,
+                    origin: entry.origin,
+                    scale: entry.scale,
+                    pointer: entry.pointer ?? null,
+                    pointer_error: entry.pointerError ?? null,
+                });
             } catch (e) {
                 this._send({error: e.message});
             }
