@@ -28,7 +28,7 @@ Written in Rust with GPUI.
 
 *Record sound only, from the system or one app. The live preview button keeps the desktop visible while you choose the source.*
 
-- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. Select a range on the timeline to cut the beginning, end, or middle, replay the original or edited version, then save. Cuts use ffmpeg trim filters and concat so video and audio boundaries are exact; video is re-encoded at high quality, and FLAC/WAV stay lossless.
+- **Trim recordings**: after saving a video or audio recording, choose **Edit** in the notification. The timeline shows start and end handles on every part: drag handles to trim or cut, drag the middle of a kept or removed part to move it along the recording, and Shift-drag to select a range. Hover parts to see their duration, and click a removed part then **Keep** to restore it. Replay the original or edited version in the same window with an orange playhead and position, original-total and edited-total timers, then save. Cuts use ffmpeg trim filters and concat so video and audio boundaries are exact; video is re-encoded at high quality, and FLAC/WAV stay lossless. Button tooltips show shortcuts.
 
 ## Settings
 
@@ -40,7 +40,7 @@ Written in Rust with GPUI.
 
 ## Install
 
-Needs GNOME 51 on Wayland, Rust, PipeWire with `pipewire-pulse`, GStreamer with its base, good, bad, ugly, libav and PipeWire plugins, and ffmpeg for trimming recordings. The installer checks for `gst-launch-1.0`, `gst-play-1.0`, `pactl`, `pw-dump`, `pw-link`, `ffmpeg` and `ffprobe`.
+Needs GNOME 51 on Wayland, Rust, PipeWire with `pipewire-pulse`, GStreamer with its base, good, bad, ugly, libav and PipeWire plugins, and ffmpeg for trimming recordings. The installer checks for `gst-launch-1.0`, `pactl`, `pw-dump`, `pw-link`, `ffmpeg` and `ffprobe`.
 
 ```sh
 ./install.sh
@@ -72,7 +72,10 @@ To go back to GNOME's own tool: `gnome-extensions disable gnome-capt@vquand`.
 | Esc | Cancel |
 | Ctrl+Z, Ctrl+S | Undo, save (editor or trim) |
 | Ctrl+Shift+Z | Redo (editor) |
-| Space, Backspace | Play edited recording, cut selected range (trim) |
+| Space, Shift+Space | Play/stop edited recording, play all (trim) |
+| I, O | Cut before, cut after selection (trim) |
+| K | Keep the clicked removed part (trim) |
+| Backspace, Delete | Cut selected range (trim) |
 | Enter, Esc | Edit selected text, finish text or deselect (editor, hand tool) |
 
 The Print key does nothing while the capture screen or the editor is open.

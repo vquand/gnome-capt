@@ -114,10 +114,17 @@ These failures already happened and looked like unrelated bugs at first.
   and the `concat` filter. Video is re-encoded at high quality (H.264 CRF 18 or
   VP9 CRF 24), while FLAC and WAV stay lossless. FLAC cut on frame boundaries
   gives the wrong duration even when lossless, so `atrim` is required.
-- `ffmpeg`, `ffprobe` and `gst-play-1.0` are required for the trim editor and
-  playback preview. Keep the runtime preview file under the private runtime
-  folder and remove it when edits change or the editor closes. Reserve output
-  names with `create_new` so two trim windows cannot overwrite each other.
+- **Playback stays in the trim window:** do not spawn `gst-play-1.0`, which
+  opens a separate player window. `gst-launch-1.0` decodes video to raw RGBA
+  through `fdsink fd=1 sync=true`; the Rust thread reads fixed-size frames and
+  GPUI paints them in the same window, while `autoaudiosink` plays sound. Keep
+  `sync=true` so video follows the audio clock, and use `video/x-raw` caps so
+  `decodebin` links the video branch rather than the audio branch.
+- `ffmpeg` and `ffprobe` are required for trimming; `gst-launch-1.0` and the
+  GStreamer base/good plugins are required for embedded playback. Keep the
+  runtime preview file under the private runtime folder and remove it when
+  edits change or the editor closes. Reserve output names with `create_new` so
+  two trim windows cannot overwrite each other.
 - Background preview and save work must block closing the window; otherwise the
   process exits while ffmpeg keeps writing an orphaned preview or partial file.
 - **Trim tests need real ffmpeg:** the integration tests spawn `ffmpeg` and

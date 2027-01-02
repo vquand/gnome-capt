@@ -6,11 +6,13 @@ use crate::{emit, emit_saved, has_extension};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{prelude::*, *};
 use serde_json::json;
+use image::RgbaImage;
 use std::fs::OpenOptions;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 struct Segment {
@@ -21,6 +23,46 @@ struct Segment {
 impl Segment {
     const MIN: f64 = 0.001;
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Part {
+    range: Segment,
+    kept: bool,
+    segment: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Handle {
+    SelectionStart,
+    SelectionEnd,
+    Boundary(usize),
+}
+
+#[derive(Clone, Copy)]
+struct SelectionDrag {
+    anchor: f64,
+    start_x: f32,
+    moved: bool,
+    part: Option<Part>,
+}
+
+#[derive(Clone, Copy)]
+struct PartDrag {
+    index: usize,
+    start_time: f64,
+    start_x: f32,
+    moved: bool,
+    part: Part,
+}
+
+const PART_MIN: f64 = Segment::MIN * 2.;
+
+const REMOVED: u32 = 0x3b3237;
+const REMOVED_SELECTED: u32 = 0x60404a;
+const HANDLE: u32 = 0xd8d8de;
+const PLAYHEAD: u32 = 0xffa62b;
+const TIMELINE_TOP: f32 = 30.;
+const TIMELINE_HEIGHT: f32 = 44.;
 
 fn merge(mut segments: Vec<Segment>) -> Vec<Segment> {
     segments.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
@@ -76,6 +118,174 @@ fn is_full(segments: &[Segment], duration: f64) -> bool {
     segments.len() == 1 && (segments[0].start - 0.).abs() < 1e-4 && (segments[0].end - duration).abs() < 1e-4
 }
 
+fn edited_duration(segments: &[Segment]) -> f64 {
+    segments.iter().map(|segment| segment.end - segment.start).sum()
+}
+
+fn edited_to_source(segments: &[Segment], elapsed: f64) -> f64 {
+    let mut left = elapsed.max(0.);
+    for segment in segments {
+        let length = segment.end - segment.start;
+        if left <= length {
+            return segment.start + left.min(length);
+        }
+        left -= length;
+    }
+    segments.last().map_or(0., |segment| segment.end)
+}
+
+fn same_range(a: Segment, b: Segment) -> bool {
+    (a.start - b.start).abs() < 1e-6 && (a.end - b.end).abs() < 1e-6
+}
+
+fn timeline_parts(segments: &[Segment], duration: f64) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let mut at = 0.;
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.start > at + Segment::MIN {
+            parts.push(Part {
+                range: Segment { start: at, end: segment.start },
+                kept: false,
+                segment: None,
+            });
+        }
+        let start = segment.start.max(at);
+        let end = segment.end.min(duration);
+        if end > start + Segment::MIN {
+            parts.push(Part {
+                range: Segment { start, end },
+                kept: true,
+                segment: Some(index),
+            });
+        }
+        at = at.max(end);
+    }
+    if duration > at + Segment::MIN {
+        parts.push(Part {
+            range: Segment { start: at, end: duration },
+            kept: false,
+            segment: None,
+        });
+    }
+    parts
+}
+
+fn parts_to_segments(parts: &[Part]) -> Vec<Segment> {
+    merge(
+        parts
+            .iter()
+            .filter(|part| part.kept)
+            .map(|part| part.range)
+            .collect(),
+    )
+}
+
+fn drag_boundary(origin: &[Part], duration: f64, boundary: usize, time: f64) -> Vec<Segment> {
+    if origin.is_empty() {
+        return Vec::new();
+    }
+    let len = origin.len();
+    let time = time.clamp(0., duration);
+    let mut parts = origin.to_vec();
+    if boundary == 0 {
+        let end = origin[0].range.end;
+        let max = (end - PART_MIN).max(0.);
+        let at = time.clamp(0., max);
+        if at > PART_MIN {
+            let kept = !origin[0].kept;
+            parts[0].range.start = at;
+            parts.insert(
+                0,
+                Part {
+                    range: Segment { start: 0., end: at },
+                    kept,
+                    segment: None,
+                },
+            );
+        }
+    } else if boundary == len {
+        let start = origin[len - 1].range.start;
+        let min = (start + PART_MIN).min(duration);
+        let at = time.clamp(min, duration);
+        if at < duration - PART_MIN {
+            let kept = !origin[len - 1].kept;
+            parts[len - 1].range.end = at;
+            parts.push(Part {
+                range: Segment { start: at, end: duration },
+                kept,
+                segment: None,
+            });
+        }
+    } else {
+        let left = origin[boundary - 1];
+        let right = origin[boundary];
+        if boundary == 1 && !left.kept && left.range.start <= PART_MIN && time <= PART_MIN {
+            parts.remove(0);
+            parts[0].range.start = 0.;
+        } else if boundary + 1 == len
+            && !right.kept
+            && right.range.end >= duration - PART_MIN
+            && time >= duration - PART_MIN
+        {
+            parts.pop();
+            parts[boundary - 1].range.end = duration;
+        } else {
+            let min = left.range.start + PART_MIN;
+            let max = (right.range.end - PART_MIN).max(min);
+            let at = time.clamp(min, max);
+            parts[boundary - 1].range.end = at;
+            parts[boundary].range.start = at;
+        }
+    }
+    parts_to_segments(&parts)
+}
+
+fn move_part(origin: &[Part], duration: f64, index: usize, delta: f64) -> Vec<Segment> {
+    let Some(part) = origin.get(index).copied() else {
+        return parts_to_segments(origin);
+    };
+    let len = origin.len();
+    let (a, b) = (part.range.start, part.range.end);
+    let min = if index > 0 {
+        (origin[index - 1].range.start + PART_MIN - a).max(-a)
+    } else {
+        -a
+    };
+    let max = if index + 1 < len {
+        (origin[index + 1].range.end - PART_MIN - b).min(duration - b)
+    } else {
+        duration - b
+    };
+    let delta = if min <= max { delta.clamp(min, max) } else { 0. };
+    let mut parts = origin.to_vec();
+    parts[index].range.start = a + delta;
+    parts[index].range.end = b + delta;
+    if index > 0 {
+        parts[index - 1].range.end = a + delta;
+    }
+    if index + 1 < len {
+        parts[index + 1].range.start = b + delta;
+    }
+    if index == 0 && a + delta > PART_MIN {
+        parts.insert(
+            0,
+            Part {
+                range: Segment { start: 0., end: a + delta },
+                kept: !part.kept,
+                segment: None,
+            },
+        );
+    }
+    if index + 1 == len && b + delta < duration - PART_MIN {
+        parts.push(Part {
+            range: Segment { start: b + delta, end: duration },
+            kept: !part.kept,
+            segment: None,
+        });
+    }
+    parts_to_segments(&parts)
+}
+
 fn probe_streams(file: &Path) -> Result<(bool, bool)> {
     let output = Command::new("ffprobe")
         .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "default=nw=1:nk=1"])
@@ -99,6 +309,85 @@ fn probe_streams(file: &Path) -> Result<(bool, bool)> {
     }
     ensure!(video || audio, "recording has no video or audio");
     Ok((video, audio))
+}
+
+const PREVIEW_MAX_WIDTH: u32 = 720;
+const PREVIEW_MAX_HEIGHT: u32 = 360;
+
+fn probe_video_size(file: &Path) -> Result<[u32; 2]> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+            "-of", "csv=s=x:p=0",
+        ])
+        .arg(file)
+        .output()
+        .context("cannot run ffprobe")?;
+    ensure!(
+        output.status.success(),
+        "cannot read recording: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    let (width, height) = line.split_once('x').context("video has no size")?;
+    let size = [width.parse()?, height.parse()?];
+    ensure!(size[0] > 0 && size[1] > 0, "video has no size");
+    Ok(size)
+}
+
+fn preview_size([width, height]: [u32; 2]) -> [u32; 2] {
+    let scale = (PREVIEW_MAX_WIDTH as f32 / width as f32)
+        .min(PREVIEW_MAX_HEIGHT as f32 / height as f32)
+        .min(1.);
+    let even = |value: u32| (value.max(1) & !1).max(2);
+    [
+        even((width as f32 * scale).round() as u32),
+        even((height as f32 * scale).round() as u32),
+    ]
+}
+
+fn playback_args(path: &Path, size: Option<[u32; 2]>, has_audio: bool) -> Vec<String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut args = vec![
+        "-q".into(),
+        "filesrc".into(),
+        format!("location={name}"),
+        "!".into(),
+        "decodebin".into(),
+        "name=d".into(),
+    ];
+    if let Some([width, height]) = size {
+        args.extend([
+            "d.".into(),
+            "!".into(),
+            "queue".into(),
+            "!".into(),
+            "videoconvert".into(),
+            "!".into(),
+            "videoscale".into(),
+            "!".into(),
+            format!("video/x-raw,format=RGBA,width={width},height={height}"),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+            "sync=true".into(),
+        ]);
+    }
+    if has_audio {
+        args.extend([
+            "d.".into(),
+            "!".into(),
+            "queue".into(),
+            "!".into(),
+            "audioconvert".into(),
+            "!".into(),
+            "audioresample".into(),
+            "!".into(),
+            "autoaudiosink".into(),
+        ]);
+    }
+    args
 }
 
 fn filter_graph(segments: &[Segment], has_video: bool, has_audio: bool) -> String {
@@ -257,10 +546,27 @@ struct Trim {
     segments: Vec<Segment>,
     history: Vec<Vec<Segment>>,
     selection: Option<(f64, f64)>,
-    dragging: Option<f64>,
+    selection_drag: Option<SelectionDrag>,
+    handle_drag: Option<Handle>,
+    part_drag: Option<PartDrag>,
+    drag_parts: Option<Vec<Part>>,
+    drag_before: Option<Vec<Segment>>,
+    drag_changed: bool,
+    selected_removed: Option<Segment>,
+    hover_handle: Option<Handle>,
+    hover_part: Option<Part>,
+    hover_tip_x: f32,
     timeline: Option<Bounds<Pixels>>,
     playback: Option<Child>,
+    playback_id: u64,
     playing: Option<&'static str>,
+    play_started: Option<Instant>,
+    play_elapsed: f64,
+    play_time: Option<f64>,
+    has_audio: bool,
+    preview_size: Option<[u32; 2]>,
+    picture: Option<Arc<RenderImage>>,
+    frame_slot: Option<Arc<Mutex<Option<Vec<u8>>>>>,
     preview: Option<PathBuf>,
     busy: Option<&'static str>,
     error: Option<String>,
@@ -271,19 +577,21 @@ pub fn run(file: PathBuf, kind: String) -> Result<()> {
     let file = std::fs::canonicalize(&file)
         .with_context(|| format!("cannot open {}", file.display()))?;
     let duration = probe_duration(&file)?;
+    let (has_video, has_audio) = probe_streams(&file)?;
+    let preview_size = if has_video { Some(preview_size(probe_video_size(&file)?)) } else { None };
     if has_extension() {
         emit(json!({"event": "annotating"}));
     }
     let title = if kind == "video" { "Trim video" } else { "Trim audio" };
     gpui_platform::application().with_assets(Assets).run(move |cx| {
         let options = WindowOptions {
-            window_min_size: Some(size(px(560.), px(320.))),
-            ..window_options(title, size(px(780.), px(430.)), cx)
+            window_min_size: Some(size(px(640.), px(480.))),
+            ..window_options(title, size(px(900.), px(680.)), cx)
         };
         let source = file.clone();
         let kind = kind.clone();
         let opened = cx.open_window(options, move |window, cx| {
-            let trim = cx.new(|cx| Trim::new(source, kind, duration, cx));
+            let trim = cx.new(|cx| Trim::new(source, kind, duration, has_audio, preview_size, cx));
             let entity = trim.clone();
             window.on_window_should_close(cx, move |_, cx| entity.read(cx).busy.is_none());
             window.focus(&trim.read(cx).focus.clone(), cx);
@@ -295,7 +603,14 @@ pub fn run(file: PathBuf, kind: String) -> Result<()> {
 }
 
 impl Trim {
-    fn new(source: PathBuf, kind: String, duration: f64, cx: &mut Context<Self>) -> Self {
+    fn new(
+        source: PathBuf,
+        kind: String,
+        duration: f64,
+        has_audio: bool,
+        preview_size: Option<[u32; 2]>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus: cx.focus_handle(),
             source,
@@ -304,10 +619,27 @@ impl Trim {
             segments: vec![Segment { start: 0., end: duration }],
             history: Vec::new(),
             selection: None,
-            dragging: None,
+            selection_drag: None,
+            handle_drag: None,
+            part_drag: None,
+            drag_parts: None,
+            drag_before: None,
+            drag_changed: false,
+            selected_removed: None,
+            hover_handle: None,
+            hover_part: None,
+            hover_tip_x: 0.,
             timeline: None,
             playback: None,
+            playback_id: 0,
             playing: None,
+            play_started: None,
+            play_elapsed: 0.,
+            play_time: None,
+            has_audio,
+            preview_size,
+            picture: None,
+            frame_slot: None,
             preview: None,
             busy: None,
             error: None,
@@ -319,11 +651,14 @@ impl Trim {
     }
 
     fn stop_playback(&mut self) {
+        self.playback_id += 1;
         if let Some(mut child) = self.playback.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         self.playing = None;
+        self.play_started = None;
+        self.frame_slot = None;
     }
 
     fn remove_preview(&mut self) {
@@ -334,6 +669,8 @@ impl Trim {
 
     fn invalidate_preview(&mut self) {
         self.stop_playback();
+        self.play_elapsed = 0.;
+        self.play_time = None;
         self.remove_preview();
     }
 
@@ -347,6 +684,7 @@ impl Trim {
         }
         self.history.push(self.segments.clone());
         self.segments = next;
+        self.selected_removed = None;
         self.invalidate_preview();
         self.error = None;
         cx.notify();
@@ -360,6 +698,30 @@ impl Trim {
             return;
         };
         self.segments = previous;
+        self.selected_removed = None;
+        self.invalidate_preview();
+        self.error = None;
+        cx.notify();
+    }
+
+    fn keep_selected_removed(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(range) = self.selected_removed else {
+            return;
+        };
+        let mut next = self.segments.clone();
+        next.push(range);
+        let next = merge(next);
+        if next == self.segments {
+            self.selected_removed = None;
+            cx.notify();
+            return;
+        }
+        self.history.push(self.segments.clone());
+        self.segments = next;
+        self.selected_removed = None;
         self.invalidate_preview();
         self.error = None;
         cx.notify();
@@ -388,47 +750,165 @@ impl Trim {
         }
     }
 
+    fn apply_frame(&mut self, bytes: Vec<u8>) {
+        let Some([width, height]) = self.preview_size else {
+            return;
+        };
+        if bytes.len() != width as usize * height as usize * 4 {
+            return;
+        }
+        if let Some(image) = RgbaImage::from_raw(width, height, bytes) {
+            self.picture = Some(to_gpui(image));
+        }
+    }
+
+    fn poll_frames(&mut self, id: u64, slot: Arc<Mutex<Option<Vec<u8>>>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let done = weak
+                    .update(cx, |this, cx| {
+                        if this.playback_id != id || this.frame_slot.is_none() {
+                            return true;
+                        }
+                        let frame = slot.lock().unwrap_or_else(|error| error.into_inner()).take();
+                        if let Some(frame) = frame {
+                            this.apply_frame(frame);
+                            cx.notify();
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn update_play_clock(&mut self) {
+        let Some(started) = self.play_started else {
+            return;
+        };
+        let edited = self.playing == Some("edited");
+        let total = if edited { edited_duration(&self.segments) } else { self.duration };
+        self.play_elapsed = started.elapsed().as_secs_f64().min(total);
+        self.play_time = Some(if edited {
+            edited_to_source(&self.segments, self.play_elapsed)
+        } else {
+            self.play_elapsed
+        });
+    }
+
+    fn poll_playback(&mut self, id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let done = weak
+                    .update(cx, |this, cx| {
+                        if this.playback_id != id {
+                            return true;
+                        }
+                        let result = match this.playback.as_mut() {
+                            Some(child) => child.try_wait(),
+                            None => return true,
+                        };
+                        match result {
+                            Ok(Some(status)) => {
+                                this.update_play_clock();
+                                if let Some(slot) = this.frame_slot.take()
+                                    && let Some(frame) =
+                                        slot.lock().unwrap_or_else(|error| error.into_inner()).take()
+                                {
+                                    this.apply_frame(frame);
+                                }
+                                this.playback = None;
+                                this.play_started = None;
+                                this.playing = None;
+                                if !status.success() {
+                                    this.error = Some(format!("playback failed ({status})"));
+                                }
+                                cx.notify();
+                                true
+                            }
+                            Ok(None) => {
+                                this.update_play_clock();
+                                cx.notify();
+                                false
+                            }
+                            Err(error) => {
+                                if let Some(mut child) = this.playback.take() {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                }
+                                this.play_started = None;
+                                this.playing = None;
+                                this.frame_slot = None;
+                                this.error = Some(format!("playback failed: {error}"));
+                                cx.notify();
+                                true
+                            }
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn play_path(&mut self, path: &Path, label: &'static str, cx: &mut Context<Self>) {
         self.stop_playback();
-        match Command::new("gst-play-1.0")
-            .args(["--no-interactive", "--quiet"])
-            .arg(path)
+        let args = playback_args(path, self.preview_size, self.has_audio);
+        let mut command = Command::new("gst-launch-1.0");
+        command
+            .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => {
+            .stdout(if self.preview_size.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stderr(Stdio::null());
+        if let Some(parent) = path.parent() {
+            command.current_dir(parent);
+        }
+        match command.spawn() {
+            Ok(mut child) => {
+                let slot = if let Some([width, height]) = self.preview_size {
+                    match child.stdout.take() {
+                        Some(mut stdout) => {
+                            let slot = Arc::new(Mutex::new(None));
+                            let reader_slot = slot.clone();
+                            let frame_bytes = width as usize * height as usize * 4;
+                            std::thread::spawn(move || {
+                                loop {
+                                    let mut frame = vec![0; frame_bytes];
+                                    if stdout.read_exact(&mut frame).is_err() {
+                                        break;
+                                    }
+                                    *reader_slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(frame);
+                                }
+                            });
+                            Some(slot)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                self.playback_id += 1;
+                let id = self.playback_id;
+                self.frame_slot = slot.clone();
                 self.playback = Some(child);
                 self.playing = Some(label);
+                self.play_started = Some(Instant::now());
+                self.play_elapsed = 0.;
+                self.play_time = Some(0.);
                 self.error = None;
-                cx.spawn(async move |weak, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_millis(250)).await;
-                        let done = weak
-                            .update(cx, |this, cx| {
-                                if let Some(child) = &mut this.playback {
-                                    if let Ok(Some(status)) = child.try_wait() {
-                                        this.playback = None;
-                                        this.playing = None;
-                                        if !status.success() {
-                                            this.error = Some(format!("playback failed ({status})"));
-                                        }
-                                        cx.notify();
-                                        return true;
-                                    }
-                                    false
-                                } else {
-                                    true
-                                }
-                            })
-                            .unwrap_or(true);
-                        if done {
-                            break;
-                        }
-                    }
-                })
-                .detach();
+                if let Some(slot) = slot {
+                    self.poll_frames(id, slot, cx);
+                }
+                self.poll_playback(id, cx);
             }
             Err(error) => {
                 self.playing = None;
@@ -497,6 +977,7 @@ impl Trim {
         if self.busy.is_some() {
             return;
         }
+        self.update_play_clock();
         self.stop_playback();
         cx.notify();
     }
@@ -563,6 +1044,27 @@ impl Trim {
         .detach();
     }
 
+    fn timeline_bar(&self) -> Option<Bounds<Pixels>> {
+        let bounds = self.timeline?;
+        Some(Bounds::new(
+            bounds.origin + point(px(8.), px(TIMELINE_TOP)),
+            size((bounds.size.width - px(16.)).max(px(1.)), px(TIMELINE_HEIGHT)),
+        ))
+    }
+
+    fn timeline_x(&self, time: f64) -> Option<Pixels> {
+        let bar = self.timeline_bar()?;
+        Some(bar.left() + bar.size.width * (time / self.duration).clamp(0., 1.) as f32)
+    }
+
+    fn timeline_hit_area(&self) -> Option<Bounds<Pixels>> {
+        let bar = self.timeline_bar()?;
+        Some(Bounds::new(
+            point(bar.left() - px(4.), bar.top() - px(10.)),
+            size(bar.size.width + px(8.), bar.size.height + px(20.)),
+        ))
+    }
+
     fn time_at(&self, x: Pixels) -> f64 {
         let Some(bounds) = self.timeline else {
             return 0.;
@@ -573,34 +1075,304 @@ impl Trim {
         fraction as f64 * self.duration
     }
 
+    fn part_at(&self, time: f64) -> Option<Part> {
+        timeline_parts(&self.segments, self.duration)
+            .into_iter()
+            .find(|part| time >= part.range.start && time <= part.range.end)
+    }
+
+    fn boundary_handles(&self) -> Vec<(Handle, f64)> {
+        let parts = timeline_parts(&self.segments, self.duration);
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let len = parts.len();
+        (0..=len)
+            .filter(|&boundary| {
+                (boundary != 0 || parts[0].kept)
+                    && (boundary != len || parts[len - 1].kept)
+            })
+            .map(|boundary| {
+                let time = if boundary == 0 {
+                    0.
+                } else if boundary == len {
+                    self.duration
+                } else {
+                    parts[boundary - 1].range.end
+                };
+                (Handle::Boundary(boundary), time)
+            })
+            .collect()
+    }
+
+    fn selection_handles(&self) -> Vec<(Handle, f64)> {
+        self.selection
+            .filter(|(start, end)| end - start > Segment::MIN)
+            .map(|(start, end)| {
+                vec![
+                    (Handle::SelectionStart, start),
+                    (Handle::SelectionEnd, end),
+                ]
+            })
+            .unwrap_or_default()
+    }
+
+    fn hit_handle(&self, at: Point<Pixels>) -> Option<Handle> {
+        let area = self.timeline_hit_area()?;
+        if !area.contains(&at) {
+            return None;
+        }
+        let hit = px(11.);
+        for (handle, time) in self
+            .selection_handles()
+            .into_iter()
+            .chain(self.boundary_handles())
+        {
+            if let Some(x) = self.timeline_x(time)
+                && (at.x - x).abs() <= hit
+            {
+                return Some(handle);
+            }
+        }
+        None
+    }
+
+    fn can_keep_removed(&self) -> bool {
+        let Some(range) = self.selected_removed else {
+            return false;
+        };
+        timeline_parts(&self.segments, self.duration)
+            .iter()
+            .any(|part| !part.kept && same_range(part.range, range))
+    }
+
+    fn update_hover(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let timeline = self.timeline;
+        let inside = self.timeline_hit_area().is_some_and(|area| area.contains(&at));
+        let handle = if inside { self.hit_handle(at) } else { None };
+        let part = if inside
+            && handle.is_none()
+            && self.selection_drag.is_none()
+            && self.handle_drag.is_none()
+            && self.part_drag.is_none()
+        {
+            self.part_at(self.time_at(at.x))
+        } else {
+            None
+        };
+        let mut changed = false;
+        if self.hover_handle != handle {
+            self.hover_handle = handle;
+            changed = true;
+        }
+        let tip_x = match (timeline, part) {
+            (Some(bounds), Some(_)) => {
+                let width = f32::from(bounds.size.width);
+                (f32::from(at.x - bounds.left()) - 55.).clamp(4., (width - 130.).max(4.))
+            }
+            _ => 0.,
+        };
+        if self.hover_part != part || (part.is_some() && (self.hover_tip_x - tip_x).abs() > 0.5) {
+            self.hover_part = part;
+            self.hover_tip_x = tip_x;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
         window.focus(&self.focus, cx);
-        if self.timeline.is_none_or(|bounds| !bounds.contains(&event.position)) {
+        if self.timeline_hit_area().is_none_or(|area| !area.contains(&event.position)) {
             return;
         }
         let time = self.time_at(event.position.x);
+        let parts = timeline_parts(&self.segments, self.duration);
+        if let Some(handle) = self.hit_handle(event.position) {
+            self.handle_drag = Some(handle);
+            self.drag_parts = matches!(handle, Handle::Boundary(_)).then(|| parts.clone());
+            self.drag_before = matches!(handle, Handle::Boundary(_)).then(|| self.segments.clone());
+            self.drag_changed = false;
+            self.selection_drag = None;
+            self.part_drag = None;
+            self.hover_part = None;
+            self.hover_handle = Some(handle);
+            cx.notify();
+            return;
+        }
+        if !event.modifiers.shift
+            && parts.len() > 1
+            && let Some((index, part)) = parts
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, part)| time >= part.range.start && time <= part.range.end)
+        {
+            self.part_drag = Some(PartDrag {
+                index,
+                start_time: time,
+                start_x: f32::from(event.position.x),
+                moved: false,
+                part,
+            });
+            self.drag_parts = Some(parts);
+            self.drag_before = Some(self.segments.clone());
+            self.drag_changed = false;
+            self.selection_drag = None;
+            self.handle_drag = None;
+            self.selection = None;
+            self.selected_removed = None;
+            self.hover_part = None;
+            self.hover_handle = None;
+            cx.notify();
+            return;
+        }
+        self.selection_drag = Some(SelectionDrag {
+            anchor: time,
+            start_x: f32::from(event.position.x),
+            moved: false,
+            part: self.part_at(time),
+        });
         self.selection = Some((time, time));
-        self.dragging = Some(time);
+        self.selected_removed = None;
+        self.part_drag = None;
+        self.handle_drag = None;
+        self.hover_part = None;
         cx.notify();
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.pressed_button != Some(MouseButton::Left) {
+        if let Some(handle) = self.handle_drag {
+            let time = self.time_at(event.position.x);
+            let mut changed = false;
+            if let Handle::Boundary(boundary) = handle {
+                let origin = self.drag_parts.clone().unwrap_or_default();
+                let next = drag_boundary(&origin, self.duration, boundary, time);
+                if next != self.segments {
+                    if !self.drag_changed {
+                        if let Some(original) = self.drag_before.take() {
+                            self.history.push(original);
+                        }
+                        self.drag_changed = true;
+                    }
+                    self.segments = next;
+                    self.selected_removed = None;
+                    self.invalidate_preview();
+                    self.error = None;
+                    changed = true;
+                }
+            } else if let Some((start, end)) = self.selection {
+                let time = time.clamp(0., self.duration);
+                match handle {
+                    Handle::SelectionStart => {
+                        if time <= end - Segment::MIN {
+                            self.selection = Some((time, end));
+                        } else {
+                            self.selection = Some((end, time.max(end)));
+                            self.handle_drag = Some(Handle::SelectionEnd);
+                        }
+                    }
+                    Handle::SelectionEnd => {
+                        if time >= start + Segment::MIN {
+                            self.selection = Some((start, time));
+                        } else {
+                            self.selection = Some((time.min(start), start));
+                            self.handle_drag = Some(Handle::SelectionStart);
+                        }
+                    }
+                    _ => {}
+                }
+                self.selected_removed = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
             return;
         }
-        let Some(anchor) = self.dragging else {
+        if let Some(mut drag) = self.part_drag {
+            if (f32::from(event.position.x) - drag.start_x).abs() > 2. {
+                drag.moved = true;
+            }
+            if drag.moved {
+                let time = self.time_at(event.position.x);
+                let origin = self.drag_parts.clone().unwrap_or_default();
+                let next = move_part(&origin, self.duration, drag.index, time - drag.start_time);
+                if next != self.segments {
+                    if !self.drag_changed {
+                        if let Some(original) = self.drag_before.take() {
+                            self.history.push(original);
+                        }
+                        self.drag_changed = true;
+                    }
+                    self.segments = next;
+                    self.selected_removed = None;
+                    self.invalidate_preview();
+                    self.error = None;
+                    cx.notify();
+                }
+            }
+            self.part_drag = Some(drag);
             return;
-        };
-        let time = self.time_at(event.position.x);
-        self.selection = Some((anchor.min(time), anchor.max(time)));
-        cx.notify();
+        }
+        if let Some(mut drag) = self.selection_drag {
+            if (f32::from(event.position.x) - drag.start_x).abs() > 2. {
+                drag.moved = true;
+            }
+            if drag.moved {
+                let time = self.time_at(event.position.x);
+                self.selection = Some((drag.anchor.min(time), drag.anchor.max(time)));
+                self.selected_removed = None;
+                cx.notify();
+            }
+            self.selection_drag = Some(drag);
+            return;
+        }
+        self.update_hover(event.position, cx);
     }
 
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging.take().is_some() {
+        if let Some(drag) = self.part_drag.take() {
+            if !drag.moved {
+                if !drag.part.kept {
+                    self.selected_removed = Some(drag.part.range);
+                    self.selection = None;
+                } else {
+                    self.selected_removed = None;
+                    self.selection = Some((drag.start_time, drag.start_time));
+                }
+            }
+            self.drag_parts = None;
+            self.drag_before = None;
+            self.drag_changed = false;
+            cx.notify();
+            return;
+        }
+        if self.handle_drag.take().is_some() {
+            if self.drag_changed {
+                let segments = std::mem::take(&mut self.segments);
+                self.segments = merge(segments);
+                self.selected_removed = None;
+                self.invalidate_preview();
+            }
+            self.drag_parts = None;
+            self.drag_before = None;
+            self.drag_changed = false;
+            cx.notify();
+            return;
+        }
+        if let Some(drag) = self.selection_drag.take() {
+            if !drag.moved
+                && let Some(part) = drag.part
+                && !part.kept
+            {
+                self.selected_removed = Some(part.range);
+                self.selection = None;
+            }
             cx.notify();
         }
     }
@@ -622,10 +1394,16 @@ impl Trim {
                 "s" => self.save(window, cx),
                 _ => return,
             }
+        } else if event.keystroke.modifiers.shift && event.keystroke.key.as_str() == "space" {
+            self.play_all(cx);
         } else {
             match event.keystroke.key.as_str() {
                 "escape" => window.remove_window(),
+                "space" if self.playback.is_some() => self.stop(cx),
                 "space" => self.play_edited(cx),
+                "i" => self.cut_before_selection(cx),
+                "o" => self.cut_after_selection(cx),
+                "k" => self.keep_selected_removed(cx),
                 "delete" | "backspace" => self.cut_selection(cx),
                 _ => return,
             }
@@ -635,28 +1413,120 @@ impl Trim {
 
     fn paint_timeline(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let bar = Bounds::new(
-            bounds.origin + point(px(8.), px(20.)),
-            size((bounds.size.width - px(16.)).max(px(1.)), px(44.)),
+            bounds.origin + point(px(8.), px(TIMELINE_TOP)),
+            size((bounds.size.width - px(16.)).max(px(1.)), px(TIMELINE_HEIGHT)),
         );
+        let bar_top = bar.top();
+        let bar_height = bar.size.height;
         window.paint_quad(fill(bar, rgb(0x28282c)).corner_radii(px(8.)));
         let map = |time: f64| bar.left() + bar.size.width * (time / self.duration).clamp(0., 1.) as f32;
-        for segment in &self.segments {
-            let (left, right) = (map(segment.start), map(segment.end));
+        let parts = timeline_parts(&self.segments, self.duration);
+        let selected_removed = self
+            .selected_removed
+            .filter(|_| self.can_keep_removed());
+        for part in &parts {
+            let (left, right) = (map(part.range.start), map(part.range.end));
+            if right <= left {
+                continue;
+            }
+            let piece = Bounds::new(
+                point(left, bar.top()),
+                size((right - left).max(px(1.)), bar.size.height),
+            );
+            let selected = !part.kept
+                && selected_removed.is_some_and(|range| same_range(range, part.range));
+            let color = if part.kept {
+                ACCENT
+            } else if selected {
+                REMOVED_SELECTED
+            } else {
+                REMOVED
+            };
+            window.paint_quad(fill(piece, rgb(color)).corner_radii(px(3.)));
+            if selected {
+                window.paint_quad(outline(piece, rgb(TEXT), BorderStyle::Solid));
+            }
+        }
+        if let Some(hover) = self.hover_part {
+            let (left, right) = (map(hover.range.start), map(hover.range.end));
             if right > left {
-                let piece = Bounds::new(point(left, bar.top()), size((right - left).max(px(1.)), bar.size.height));
-                window.paint_quad(fill(piece, rgb(ACCENT)).corner_radii(px(4.)));
+                let piece = Bounds::new(
+                    point(left, bar.top()),
+                    size((right - left).max(px(1.)), bar.size.height),
+                );
+                window.paint_quad(fill(piece, rgba(0xffffff18)).corner_radii(px(3.)));
+                window.paint_quad(outline(piece, rgba(0xffffff66), BorderStyle::Solid));
             }
         }
         if let Some((start, end)) = self.selection {
             let (left, right) = (map(start), map(end));
             if right - left > px(1.) {
                 let selected = Bounds::new(point(left, bar.top()), size(right - left, bar.size.height));
-                window.paint_quad(fill(selected, rgba(0xffffff40)));
+                window.paint_quad(fill(selected, rgba(0xffffff2c)));
                 window.paint_quad(outline(selected, rgb(TEXT), BorderStyle::Solid));
             } else {
                 let line = Bounds::new(point(left - px(1.), bar.top()), size(px(2.), bar.size.height));
                 window.paint_quad(fill(line, rgb(TEXT)));
             }
+        }
+        let active = self.handle_drag.or(self.hover_handle);
+        let draw_handle = |window: &mut Window, x: Pixels, handle: Handle| {
+            let selection = matches!(handle, Handle::SelectionStart | Handle::SelectionEnd);
+            let is_active = active == Some(handle);
+            let width = if selection {
+                if is_active { 10. } else { 7. }
+            } else if is_active {
+                9.
+            } else {
+                6.
+            };
+            let height = if selection { 54. } else { 46. };
+            let offset = if selection { 5. } else { 1. };
+            let grip = Bounds::new(
+                point(x - px(width / 2.), bar_top - px(offset)),
+                size(px(width), px(height)),
+            );
+            let fill_color = if is_active {
+                TEXT
+            } else if selection {
+                0xf2f2f4
+            } else {
+                HANDLE
+            };
+            let outline_color = if selection || is_active { ACCENT } else { 0x18181a };
+            window.paint_quad(fill(grip, rgb(fill_color)).corner_radii(px(3.5)));
+            window.paint_quad(outline(grip, rgb(outline_color), BorderStyle::Solid));
+            let mark = Bounds::new(
+                point(x - px(0.5), bar_top - px(offset) + px(height / 2. - 6.)),
+                size(px(1.), px(12.)),
+            );
+            window.paint_quad(fill(mark, rgb(if is_active { 0x242428 } else { 0x5a5a62 })));
+        };
+        for (handle, time) in self.boundary_handles() {
+            if let Some(x) = self.timeline_x(time) {
+                draw_handle(window, x, handle);
+            }
+        }
+        for (handle, time) in self.selection_handles() {
+            if let Some(x) = self.timeline_x(time) {
+                draw_handle(window, x, handle);
+            }
+        }
+        if self.playback.is_some()
+            && let Some(time) = self.play_time
+        {
+            let x = map(time);
+            let line = Bounds::new(
+                point(x - px(1.5), bar_top - px(10.)),
+                size(px(3.), bar_height + px(20.)),
+            );
+            window.paint_quad(fill(line, rgb(PLAYHEAD)).corner_radii(px(1.5)));
+            let knob = Bounds::new(
+                point(x - px(5.), bar_top - px(15.)),
+                size(px(10.), px(10.)),
+            );
+            window.paint_quad(fill(knob, rgb(PLAYHEAD)).corner_radii(px(5.)));
+            window.paint_quad(outline(knob, rgb(0x1d1d20), BorderStyle::Solid));
         }
         window.paint_quad(outline(bar, rgb(RAISED), BorderStyle::Solid));
     }
@@ -677,20 +1547,47 @@ impl Render for Trim {
         let has_selection = selection.is_some() && editable;
         let has_range = selection.is_some_and(|(start, end)| end - start > Segment::MIN) && editable;
         let file_name = self.source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let playing = self.playback.is_some();
+        let edited_total = edited_duration(&self.segments);
+        let can_move_parts = timeline_parts(&self.segments, self.duration).len() > 1;
         let info = match selection {
             Some((start, end)) => format!(
-                "Duration {} · selected {} – {}",
-                format_time(self.duration),
+                "Selected {} – {}",
                 format_time(start),
                 format_time(end)
             ),
-            None => format!("Duration {} · drag on the timeline to choose a cut", format_time(self.duration)),
+            None if can_move_parts => {
+                "Drag a part to move it · Shift-drag to select a range · drag handles to trim".into()
+            }
+            None => "Drag to select a range · drag the start and end handles to trim".into(),
         };
         let status = self
             .busy
             .map(str::to_string)
             .or_else(|| self.error.clone())
             .or_else(|| self.playing.map(|label| format!("Playing {label}…")));
+        let cursor = if !editable {
+            CursorStyle::Arrow
+        } else if self.part_drag.is_some() {
+            CursorStyle::ClosedHand
+        } else if self.hover_handle.is_some() {
+            CursorStyle::ResizeLeftRight
+        } else if let Some(part) = self.hover_part {
+            if can_move_parts {
+                CursorStyle::OpenHand
+            } else if !part.kept {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::Crosshair
+            }
+        } else {
+            CursorStyle::Crosshair
+        };
+        let hover_tooltip = self.hover_part.map(|part| {
+            let kind = if part.kept { "Kept" } else { "Removed" };
+            let label = format!("{} part · {}", kind, format_time(part.range.end - part.range.start));
+            (label, self.hover_tip_x)
+        });
         let entity = cx.entity();
         let timeline = canvas(
             {
@@ -704,8 +1601,30 @@ impl Render for Trim {
             },
         )
         .size_full();
+        let play_all = {
+            let mut b = icon_button("play-all", "Play all [Shift+Space]", false);
+            if editable {
+                b = b.on_click(cx.listener(|this, _, _, cx| this.play_all(cx)));
+            } else {
+                b = b.opacity(0.4);
+            }
+            b
+        };
+        let stop = playing.then(|| {
+            icon_button("stop", "Stop [Space]", true)
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        });
+        let play_edited = (!playing).then(|| {
+            let mut b = icon_button("play", "Play edited [Space]", false);
+            if editable {
+                b = b.on_click(cx.listener(|this, _, _, cx| this.play_edited(cx)));
+            } else {
+                b = b.opacity(0.4);
+            }
+            b
+        });
         let cut_before = {
-            let mut b = button("cut-before", false).px_3().child("Cut before");
+            let mut b = icon_button("cut-before", "Cut before [I]", false);
             if has_selection {
                 b = b.on_click(cx.listener(|this, _, _, cx| this.cut_before_selection(cx)));
             } else {
@@ -714,7 +1633,7 @@ impl Render for Trim {
             b
         };
         let cut_selection = {
-            let mut b = button("cut-selection", false).px_3().child("Cut selected");
+            let mut b = icon_button("cut-selection", "Cut selected [Delete]", false);
             if has_range {
                 b = b.on_click(cx.listener(|this, _, _, cx| this.cut_selection(cx)));
             } else {
@@ -723,7 +1642,7 @@ impl Render for Trim {
             b
         };
         let cut_after = {
-            let mut b = button("cut-after", false).px_3().child("Cut after");
+            let mut b = icon_button("cut-after", "Cut after [O]", false);
             if has_selection {
                 b = b.on_click(cx.listener(|this, _, _, cx| this.cut_after_selection(cx)));
             } else {
@@ -731,8 +1650,12 @@ impl Render for Trim {
             }
             b
         };
+        let keep = self.can_keep_removed().then(|| {
+            icon_button("keep", "Keep removed part [K]", true)
+                .on_click(cx.listener(|this, _, _, cx| this.keep_selected_removed(cx)))
+        });
         let undo = {
-            let mut b = icon_button("undo", "Undo cut", false);
+            let mut b = icon_button("undo", "Undo [Ctrl+Z]", false);
             if self.history.is_empty() || !editable {
                 b = b.opacity(0.4);
             } else {
@@ -740,27 +1663,39 @@ impl Render for Trim {
             }
             b
         };
-        let mut save = button("trim-save", modified && editable)
-            .px_4()
-            .child("Save");
-        if editable {
-            save = save.on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
-        } else {
-            save = save.opacity(0.4);
-        }
-        let save = save;
-        let playing = self.playback.is_some();
-        let stop = if playing {
-            Some(
-                button("stop-playback", false)
-                    .px_3()
-                    .child("Stop")
-                    .aria_label("Stop playback")
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-            )
-        } else {
-            None
+        let save = {
+            let mut b = icon_button("save", "Save [Ctrl+S]", modified && editable);
+            if modified && editable {
+                b = b.on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+            } else {
+                b = b.opacity(0.4);
+            }
+            b
         };
+        let close = icon_button("close", "Close [Esc]", false)
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)));
+        let preview_picture = self.picture.clone();
+        let has_picture = preview_picture.is_some();
+        let preview = div()
+            .w_full()
+            .flex_1()
+            .min_h(px(180.))
+            .rounded_lg()
+            .bg(rgb(0x111113))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(preview_picture, |area, picture| {
+                area.child(img(picture).size_full().object_fit(ObjectFit::Contain))
+            })
+            .when(!has_picture, |area| {
+                area.child(
+                    icon(if self.kind == "audio" { "wave" } else { "video" })
+                        .size(px(44.))
+                        .opacity(0.35),
+                )
+            });
         div()
             .id("trim")
             .size_full()
@@ -778,11 +1713,11 @@ impl Render for Trim {
             .child(
                 header()
                     .child(icon(if self.kind == "audio" { "wave" } else { "video" }))
-                    .child(div().min_w_0().truncate().px_1().child(file_name))
+                    .child(div().min_w_0().truncate().px_2().child(file_name))
                     .child(div().flex_1())
                     .child(no_drag(undo))
                     .child(no_drag(save))
-                    .child(no_drag(icon_button("close", "Close", false)).on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))),
+                    .child(no_drag(close)),
             )
             .child(
                 div()
@@ -792,45 +1727,69 @@ impl Render for Trim {
                     .flex_col()
                     .gap_3()
                     .p_4()
+                    .child(preview)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_color(if playing { rgb(PLAYHEAD) } else { rgb(TEXT) })
+                                    .child(format_time(self.play_elapsed)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(0xc0bfbc))
+                                    .child(format!("Original {}", format_time(self.duration))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(0xc0bfbc))
+                                    .child(format!("Edited {}", format_time(edited_total))),
+                            ),
+                    )
                     .child(div().text_color(rgb(0xc0bfbc)).child(info))
                     .child(
                         div()
                             .id("trim-timeline")
-                            .h(px(84.))
+                            .relative()
+                            .h(px(100.))
                             .w_full()
-                            .cursor(if editable { CursorStyle::Crosshair } else { CursorStyle::Arrow })
+                            .cursor(cursor)
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-                            .child(timeline),
+                            .child(timeline)
+                            .when_some(hover_tooltip, |root, (label, left)| {
+                                root.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.))
+                                        .left(px(left))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(0x111113))
+                                        .border_1()
+                                        .border_color(rgb(RAISED))
+                                        .text_color(rgb(TEXT))
+                                        .text_xs()
+                                        .child(label),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                button("play-all", false)
-                                    .px_3()
-                                    .when(!editable, |b| b.opacity(0.4))
-                                    .child("Play all")
-                                    .on_click(cx.listener(|this, _, _, cx| this.play_all(cx))),
-                            )
-                            .child(
-                                button("play-edited", false)
-                                    .px_3()
-                                    .when(!editable, |b| b.opacity(0.4))
-                                    .child("Play edited")
-                                    .on_click(cx.listener(|this, _, _, cx| this.play_edited(cx))),
-                            )
-                            .when_some(stop, |row, stop| row.child(no_drag(stop))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                            .child(play_all)
+                            .when_some(play_edited, |row, button| row.child(button))
+                            .when_some(stop, |row, stop| row.child(stop))
+                            .child(div().flex_1())
                             .child(cut_before)
                             .child(cut_selection)
-                            .child(cut_after),
+                            .child(cut_after)
+                            .when_some(keep, |row, keep| row.child(keep)),
                     )
                     .when_some(status, |root, status| {
                         root.child(div().text_color(rgb(0xc0bfbc)).child(status))
@@ -842,8 +1801,9 @@ impl Render for Trim {
 #[cfg(test)]
 mod tests {
     use super::{
-        Segment, cut_after, cut_before, cut_range, format_time, is_full, probe_duration, unique_output,
-        write_trim,
+        PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, Segment, cut_after, cut_before, cut_range, drag_boundary,
+        edited_duration, edited_to_source, format_time, is_full, move_part, playback_args, preview_size,
+        probe_duration, timeline_parts, unique_output, write_trim,
     };
     use std::path::Path;
     use std::process::Command;
@@ -888,6 +1848,79 @@ mod tests {
     fn time_rounds_to_tenths_before_splitting_minutes() {
         assert_eq!(format_time(59.96), "1:00.0");
         assert_eq!(format_time(9.94), "0:09.9");
+    }
+
+    #[test]
+    fn timeline_parts_cover_kept_and_removed_regions() {
+        let parts = timeline_parts(&[seg(1., 4.), seg(8., 12.)], 12.);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].range, seg(0., 1.));
+        assert!(!parts[0].kept);
+        assert_eq!(parts[1].range, seg(1., 4.));
+        assert!(parts[1].kept);
+        assert_eq!(parts[1].segment, Some(0));
+        assert_eq!(parts[2].range, seg(4., 8.));
+        assert!(!parts[2].kept);
+        assert_eq!(parts[3].range, seg(8., 12.));
+        assert!(parts[3].kept);
+        assert_eq!(parts[3].segment, Some(1));
+    }
+
+    #[test]
+    fn edited_time_maps_to_kept_source_segments() {
+        let segments = [seg(1., 3.), seg(5., 8.)];
+        assert_eq!(edited_duration(&segments), 5.);
+        assert_eq!(edited_to_source(&segments, 0.), 1.);
+        assert_eq!(edited_to_source(&segments, 2.), 3.);
+        assert_eq!(edited_to_source(&segments, 2.5), 5.5);
+        assert_eq!(edited_to_source(&segments, 5.), 8.);
+        assert_eq!(edited_to_source(&segments, 99.), 8.);
+    }
+
+    #[test]
+    fn default_part_has_start_and_end_boundaries() {
+        let parts = timeline_parts(&[seg(0., 10.)], 10.);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(drag_boundary(&parts, 10., 0, 2.), vec![seg(2., 10.)]);
+        assert_eq!(drag_boundary(&parts, 10., 1, 7.), vec![seg(0., 7.)]);
+        assert_eq!(drag_boundary(&parts, 10., 0, 0.), vec![seg(0., 10.)]);
+        assert_eq!(drag_boundary(&parts, 10., 1, 10.), vec![seg(0., 10.)]);
+        let trimmed_start = timeline_parts(&[seg(2., 10.)], 10.);
+        assert_eq!(drag_boundary(&trimmed_start, 10., 1, 0.), vec![seg(0., 10.)]);
+        let trimmed_end = timeline_parts(&[seg(0., 7.)], 10.);
+        assert_eq!(drag_boundary(&trimmed_end, 10., 1, 10.), vec![seg(0., 10.)]);
+    }
+
+    #[test]
+    fn dragging_parts_moves_them_without_overlap() {
+        let parts = timeline_parts(&[seg(0., 4.), seg(8., 12.)], 12.);
+        assert_eq!(move_part(&parts, 12., 1, 1.), vec![seg(0., 5.), seg(9., 12.)]);
+        assert_eq!(move_part(&parts, 12., 0, 1.), vec![seg(1., 5.), seg(8., 12.)]);
+        assert_eq!(move_part(&parts, 12., 2, -1.), vec![seg(0., 4.), seg(7., 11.)]);
+        assert_eq!(drag_boundary(&parts, 12., 1, 5.), vec![seg(0., 5.), seg(8., 12.)]);
+        assert_eq!(drag_boundary(&parts, 12., 2, 6.), vec![seg(0., 4.), seg(6., 12.)]);
+    }
+
+    #[test]
+    fn preview_size_fits_inside_bounds_with_even_dimensions() {
+        assert_eq!(preview_size([1920, 1080]), [640, 360]);
+        assert_eq!(preview_size([160, 120]), [160, 120]);
+        let [width, height] = preview_size([1001, 777]);
+        assert!(width <= PREVIEW_MAX_WIDTH && height <= PREVIEW_MAX_HEIGHT);
+        assert_eq!((width % 2, height % 2), (0, 0));
+    }
+
+    #[test]
+    fn playback_args_embed_video_and_play_audio() {
+        let video = playback_args(Path::new("/tmp/a b'c.mp4"), Some([640, 360]), true);
+        assert!(video.contains(&"location=a b'c.mp4".to_string()));
+        assert!(video.contains(&"video/x-raw,format=RGBA,width=640,height=360".to_string()));
+        assert!(video.contains(&"fdsink".to_string()));
+        assert!(video.contains(&"sync=true".to_string()));
+        assert!(video.contains(&"autoaudiosink".to_string()));
+        let audio = playback_args(Path::new("/tmp/a.flac"), None, true);
+        assert!(!audio.contains(&"fdsink".to_string()));
+        assert!(audio.contains(&"autoaudiosink".to_string()));
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
